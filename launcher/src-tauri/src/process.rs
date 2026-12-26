@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
-    foreground, native,
+    foreground, native, sessions,
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -1202,6 +1202,9 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            // (These two lines date the session and name its version for a report: a start that fails at once has no
+            // line with a time.)
+            output.note(format!("Launcher {} ({}) {}", env!("CARGO_PKG_VERSION"), env!("TEQUILA_BUILD_ID"), sessions::stamp_now()));
             if details {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
             }
@@ -1221,6 +1224,8 @@ impl Runner {
             {
                 DEVICE_LOST.store(true, Ordering::Relaxed);
             }
+            let code = result.as_ref().ok().and_then(|report| report.exit.code());
+            output.note(format!("Ended {}{}", sessions::stamp_now(), code.map(|code| format!(" with {:#010x}", code as u32)).unwrap_or_default()));
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             let message = if active.cancelled {

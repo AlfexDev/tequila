@@ -67,43 +67,57 @@ const SECRET_WORDS: &[&str] = &[
     "cookie", "session", "bearer", "private",
 ];
 
+/// Names that say nothing about who the player is, and are words of our own logs: only the folder is hidden then.
+const NOBODY: &[&str] = &[
+    "user", "users", "admin", "administrator", "owner", "guest", "default", "public", "player", "gamer", "game", "home",
+    "pc", "test", "windows", "native", "classic", "tequila", "launcher",
+];
+
 /// Replaces the user's identity and secrets in `text`.
 pub struct Anonymizer {
-    /// Lower-cased prefixes that are replaced by `<USER>` (user profile path).
-    profiles: Vec<String>,
-    /// Lower-cased user names, replaced by `<USER>` as whole words.
-    names: Vec<String>,
+    /// Lower-cased folders that are replaced by `<USER>` (the user's profile), with `\\` between their parts.
+    profiles: Vec<Vec<char>>,
+    /// Lower-cased names and what stands for each, replaced as whole words.
+    names: Vec<(Vec<char>, &'static str)>,
 }
 
 impl Anonymizer {
     pub fn from_env() -> Self {
         let var = |key| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
         let profile = var("USERPROFILE").or_else(|| var("HOME"));
-        let name = var("USERNAME").or_else(|| var("USER")).or_else(|| {
-            profile
-                .as_deref()
-                .and_then(|p| Path::new(p).file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-        });
-        Self::new(profile.as_deref(), name.as_deref())
+        let name = var("USERNAME").or_else(|| var("USER"));
+        let mut made = Self::new(profile.as_deref(), name.as_deref());
+        if let Some(pc) = var("COMPUTERNAME") {
+            made.add_name(&pc, "<PC>");
+        }
+        made
     }
 
     pub fn new(profile: Option<&str>, name: Option<&str>) -> Self {
-        let mut profiles = Vec::new();
+        let mut made = Self { profiles: Vec::new(), names: Vec::new() };
         if let Some(profile) = profile {
             let back = profile.trim_end_matches(['\\', '/']).replace('/', "\\");
             if back.len() > 3 {
-                profiles.push(back.to_lowercase());
-                profiles.push(back.replace('\\', "/").to_lowercase());
-                profiles.push(back.replace('\\', "\\\\").to_lowercase());
+                made.profiles.push(folded(&back));
             }
+            // (The folder need not be called as the account is.)
+            made.add_name(back.rsplit('\\').next().unwrap_or_default(), "<USER>");
         }
-        let names = name
-            .map(str::trim)
-            .filter(|n| n.chars().count() >= 2)
-            .map(|n| vec![n.to_lowercase()])
-            .unwrap_or_default();
-        Self { profiles, names }
+        made.add_name(name.unwrap_or_default(), "<USER>");
+        made
+    }
+
+    pub(crate) fn add_name(&mut self, name: &str, with: &'static str) {
+        let name = name.trim();
+        let folded = folded(name);
+        if name.chars().count() < 2
+            || name.contains(':')
+            || NOBODY.iter().any(|nobody| name.eq_ignore_ascii_case(nobody))
+            || self.names.iter().any(|(known, _)| *known == folded)
+        {
+            return;
+        }
+        self.names.push((folded, with));
     }
 
     pub fn clean(&self, text: &str) -> String {
@@ -115,65 +129,113 @@ impl Anonymizer {
 
     fn clean_line(&self, line: &str) -> String {
         let mut out = line.to_owned();
-        for prefix in &self.profiles {
-            out = replace_ci(&out, prefix, "<USER>");
+        for folder in &self.profiles {
+            out = replace_matches(&out, folder, "<USER>", ends_part);
         }
-        for name in &self.names {
-            out = replace_word_ci(&out, name, "<USER>");
+        for (name, with) in &self.names {
+            out = replace_matches(&out, name, with, |after| !after.is_some_and(is_word));
         }
-        redact_secrets(&out)
+        redact_secrets(&redact_ids(&out))
     }
 }
 
-/// ASCII case-insensitive replacement (paths and user names on Windows).
-fn replace_ci(text: &str, needle: &str, with: &str) -> String {
-    if needle.is_empty() {
-        return text.to_owned();
-    }
-    let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        // Non-ASCII case folding changed byte offsets: fall back to exact case.
-        return text.replace(needle, with);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for (at, _) in lower.match_indices(needle) {
-        if at < last {
+fn folded(text: &str) -> Vec<char> {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// (A name can stand in a longer one, as in `jane-PC` or `jane.txt`: only letters and digits make it another word.)
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+/// Whether a folder's name can end before `after`: not where a longer name goes on (`C:\\Users\\Al` in `C:\\Users\\Alex`).
+fn ends_part(after: Option<char>) -> bool {
+    !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// Where `needle` (lower case) ends in `text`, if `text` begins with it in whatever case. A `\\` in it is any number of
+/// separators of either kind: a path in JSON has two of each.
+fn end_of(text: &str, needle: &[char]) -> Option<usize> {
+    let mut wanted = needle.iter().copied();
+    let mut next = wanted.next();
+    let mut chars = text.char_indices().peekable();
+    while let Some(want) = next {
+        let (at, c) = chars.next()?;
+        if want == '\\' {
+            if !matches!(c, '\\' | '/') {
+                return None;
+            }
+            while chars.next_if(|(_, c)| matches!(c, '\\' | '/')).is_some() {}
+        } else {
+            // (One letter can be two in lower case: the Turkish \u{130}.)
+            for lower in c.to_lowercase() {
+                if next != Some(lower) {
+                    return None;
+                }
+                next = wanted.next();
+            }
+            if next.is_none() {
+                return Some(at + c.len_utf8());
+            }
             continue;
         }
-        out.push_str(&text[last..at]);
-        out.push_str(with);
-        last = at + needle.len();
+        next = wanted.next();
+    }
+    Some(chars.peek().map_or(text.len(), |(at, _)| *at))
+}
+
+/// `text` with each `needle` that begins a word replaced, where `ends` says that it ends there too.
+fn replace_matches(text: &str, needle: &[char], with: &str, ends: impl Fn(Option<char>) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut before) = (0, None);
+    for (at, c) in text.char_indices() {
+        if at >= last
+            && !before.is_some_and(is_word)
+            && let Some(len) = end_of(&text[at..], needle)
+            && ends(text[at + len..].chars().next())
+        {
+            out.push_str(&text[last..at]);
+            out.push_str(with);
+            last = at + len;
+        }
+        before = Some(c);
     }
     out.push_str(&text[last..]);
     out
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
-}
+/// What names a person or a single device wherever it stands: other profiles' folders, mail addresses, serial numbers and
+/// the like in the paths of devices, network addresses, and ids of cards and accounts.
+fn redact_ids(line: &str) -> String {
+    use std::sync::LazyLock;
 
-fn replace_word_ci(text: &str, needle: &str, with: &str) -> String {
-    let lower = text.to_lowercase();
-    if needle.is_empty() || lower.len() != text.len() {
-        return text.to_owned();
-    }
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for (at, _) in lower.match_indices(needle) {
-        let end = at + needle.len();
-        let before = at == 0 || !is_word_byte(bytes[at - 1]);
-        let after = end == bytes.len() || !is_word_byte(bytes[end]);
-        if at < last || !before || !after {
-            continue;
+    use regex::Regex;
+    static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+        [
+            // A profile's folder: up to the next separator, or up to a space where none follows.
+            (r#"(?i)\b([a-z]:[\\/]+users[\\/]+)[^\\/:*?"<>|]+([\\/])"#, "${1}<USER>${2}"),
+            (r#"(?i)\b([a-z]:[\\/]+users[\\/]+)[^\\/:*?"<>|\s]+"#, "${1}<USER>"),
+            (r#"(^|[\s"'=(])(/home/|/Users/)[^/:"\s]+"#, "${1}${2}<USER>"),
+            (r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b", "<EMAIL>"),
+            // `\\?\hid#vid_054c&pid_0ce6#<the one device>#{<its class>}`
+            (r"(?i)((?:hid|usb|bthenum|bthledevice|swd|pci)[#\\][^#\\\s]+[#\\])[^#\\\s]+", "${1}<ID>"),
+            (r"(?i)\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b", "<ID>"),
+            (r"(?i)\bGPU-[0-9a-f]{8}-[0-9a-f-]{20,}", "<ID>"),
+            (r"\b(?:192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b", "<IP>"),
+            (r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d{2,5})\b", "<IP>${1}"),
+            (r"(?i)(`xbox\.id`, value: `)[^`]*", "${1}<ID>"),
+            (r#"(?i)\b(serial(?:[ _-]?(?:number|no))?|gamer_?tag|xuid|machine_?guid|hwid)("?\s*[:=]\s*"?)[^\s",;}]+"#, "${1}${2}<ID>"),
+        ]
+        .map(|(rule, with)| (Regex::new(rule).expect("a rule of ours"), with))
+        .into()
+    });
+    let mut out = std::borrow::Cow::Borrowed(line);
+    for (rule, with) in RULES.iter() {
+        if let std::borrow::Cow::Owned(new) = rule.replace_all(&out, *with) {
+            out = new.into();
         }
-        out.push_str(&text[last..at]);
-        out.push_str(with);
-        last = end;
     }
-    out.push_str(&text[last..]);
-    out
+    out.into_owned()
 }
 
 fn looks_secret(key: &str) -> bool {
@@ -283,7 +345,7 @@ fn body(line: &str) -> &str {
 }
 
 /// The shape of a line: its body with every run of digits as `#`.
-fn shape(line: &str) -> String {
+pub(crate) fn shape(line: &str) -> String {
     let mut out = String::with_capacity(120);
     let mut digits = false;
     for c in body(line).chars().take(160) {
@@ -300,7 +362,7 @@ fn shape(line: &str) -> String {
     out
 }
 
-fn level(line: &str) -> Option<&'static str> {
+pub(crate) fn level(line: &str) -> Option<&'static str> {
     let b = body(line);
     if b.starts_with("ERROR ") {
         Some("ERROR")
@@ -309,6 +371,14 @@ fn level(line: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether a line is one of those that tell what the session ran on and with.
+pub(crate) fn is_key_line(line: &str) -> bool {
+    use std::sync::LazyLock;
+    static MARKERS: LazyLock<Vec<String>> = LazyLock::new(|| KEY_MARKERS.iter().map(|m| m.to_ascii_lowercase()).collect());
+    let lower = line.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m.as_str()))
 }
 
 fn cut(line: &str) -> String {
@@ -344,8 +414,7 @@ pub fn digest(log: &str, tail_lines: usize) -> LogDigest {
     let mut order: Vec<String> = Vec::new();
     let mut first: HashMap<String, (usize, String)> = HashMap::new();
     for line in &lines {
-        let lower = line.to_ascii_lowercase();
-        let key = KEY_MARKERS.iter().any(|m| lower.contains(&m.to_ascii_lowercase()));
+        let key = is_key_line(line);
         if let Some(level) = level(line) {
             let k = shape(line);
             match first.get_mut(&k) {
@@ -572,7 +641,7 @@ fn write_env(s: &mut String, env: &[(String, String)], empty: &str) {
 }
 
 /// Personal folders are not needed to help: keep only the last component.
-fn file_name_only(path: &Path) -> String {
+pub(crate) fn file_name_only(path: &Path) -> String {
     if path.as_os_str().is_empty() {
         return String::new();
     }
@@ -685,6 +754,66 @@ mod tests {
     fn user_name_is_replaced_only_as_a_whole_word() {
         let a = Anonymizer::new(None, Some("al"));
         assert_eq!(a.clean("normal value al"), "normal value <USER>");
+    }
+
+    #[test]
+    fn a_name_is_found_however_it_is_written() {
+        let a = Anonymizer::new(Some(r"C:\Users\Jane Doe"), Some("jdoe"));
+        for (text, clean) in [
+            (r"C:\Users\Jane Doe\AppData", r"<USER>\AppData"),
+            (r#""C:\\Users\\jane doe\\x""#, r#""<USER>\\x""#),
+            ("c:/users/JANE DOE/x", "<USER>/x"),
+            (r"\\?\C:\Users\Jane Doe\x", r"\\?\<USER>\x"),
+            (r"C:\Users\Jane Doe", "<USER>"),
+            (r"C:\Users\Jane Doeson\x", r"C:\Users\<USER>\x"),
+            // Another account of the same PC, and the short name Windows gives a long one.
+            (r"D:\Users\bob smith\x", r"D:\Users\<USER>\x"),
+            (r"C:\Users\JANEDO~1\AppData\Local\Temp\x", r"C:\Users\<USER>\AppData\Local\Temp\x"),
+            ("/home/jane/.steam/x", "/home/<USER>/.steam/x"),
+            ("by JDOE, Jane Doe.", "by <USER>, <USER>."),
+            ("jdoes jdoe2 _jdoe jdoe-pc jdoe.txt", "jdoes jdoe2 _<USER> <USER>-pc <USER>.txt"),
+        ] {
+            assert_eq!(a.clean(text), clean, "{text}");
+        }
+        // One letter that is two in lower case, a name that is not in Latin letters, and a letter of several bytes before it.
+        let a = Anonymizer::new(Some("C:\\Users\\\u{130}lker"), Some("\u{130}lker"));
+        assert_eq!(a.clean("C:\\Users\\\u{130}lker\\x \u{130}LKER \u{e9}\u{130}lker"), "<USER>\\x <USER> \u{e9}\u{130}lker");
+        let a = Anonymizer::new(Some("C:\\Users\\\u{418}\u{432}\u{430}\u{43d}"), None);
+        assert_eq!(a.clean("C:\\Users\\\u{438}\u{432}\u{430}\u{43d}\\x \u{418}\u{412}\u{410}\u{41d}"), "<USER>\\x <USER>");
+    }
+
+    #[test]
+    fn an_account_with_a_common_word_for_a_name_leaves_the_log_readable() {
+        let a = Anonymizer::new(Some(r"C:\Users\User"), Some("User"));
+        assert_eq!(a.clean(r"user mode C:\Users\User\x"), r"user mode <USER>\x");
+    }
+
+    #[test]
+    fn what_names_a_device_an_account_or_a_network_is_taken_out() {
+        let a = anon();
+        for (text, clean) in [
+            (
+                r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#b&d3e9ee4&8&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+                r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#<ID>#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+            ),
+            (r"HID\VID_054C&PID_0CE6&MI_03\9&7CC23DF&0&0000", r"HID\VID_054C&PID_0CE6&MI_03\<ID>"),
+            ("pad a4:53:85:12:9f:01 joined", "pad <ID> joined"),
+            ("GPU-3f2b9c1a-1111-2222-3333-444455556666", "<ID>"),
+            ("at 192.168.1.20 and 84.12.3.9:4711", "at <IP> and <IP>:4711"),
+            ("mail jane@example.co.uk now", "mail <EMAIL> now"),
+            (r#"{"serial_number": "S5GX123", "xuid": 2533274}"#, r#"{"serial_number": "<ID>", "xuid": <ID>}"#),
+            ("Gamertag: Jane123", "Gamertag: <ID>"),
+        ] {
+            assert_eq!(a.clean(text), clean, "{text}");
+        }
+        for line in [
+            "driver 32.0.16.2147; dlss 310.5.2.0, sl 2.9.0.0, sdk 10.0.22000.0",
+            "[stdout] 2026-12-26T18:49:49.973253Z  INFO x::y: a=1 b=[2, 3] c=0x887a0006",
+            "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x54c59a8 (read 0x34: nothing mapped there)",
+            "serialized 12 lists; the serial queue",
+        ] {
+            assert_eq!(a.clean(line), line);
+        }
     }
 
     #[test]

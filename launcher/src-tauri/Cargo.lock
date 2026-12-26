@@ -3723,6 +3723,7 @@ version = "0.7.1"
 dependencies = [
  "anyhow",
  "larp-modman",
+ "regex",
  "reqwest 0.12.28",
  "same-file",
  "serde",

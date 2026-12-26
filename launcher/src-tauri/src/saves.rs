@@ -11,7 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const TITLE: &str = "7952987A";
+pub(crate) const TITLE: &str = "7952987A";
 const BACKUP: &str = "saves-backup-";
 
 #[derive(Default, Debug, Serialize)]

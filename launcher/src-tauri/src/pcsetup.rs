@@ -104,13 +104,13 @@ fn within(child: &mut Command, limit: Duration) -> std::io::Result<ExitStatus> {
     }
 }
 
-fn run(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = command(program).args(args).output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The data of value `name` under `key` as `reg query` prints it.
-fn reg_value(key: &str, name: &str) -> Option<String> {
+pub(crate) fn reg_value(key: &str, name: &str) -> Option<String> {
     let text = run("reg.exe", &["query", key, "/v", name])?;
     parse_reg_value(&text, name)
 }
@@ -125,7 +125,7 @@ fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     })
 }
 
-fn dword(data: &str) -> Option<u32> {
+pub(crate) fn dword(data: &str) -> Option<u32> {
     u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
 }
 
@@ -159,19 +159,21 @@ fn elevated_powershell(script: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-struct Facts {
-    gpu: String,
-    vendor: u32,
+pub(crate) struct Facts {
+    pub(crate) gpu: String,
+    pub(crate) vendor: u32,
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
-    nvidia_driver: Option<(u32, u32)>,
+    pub(crate) nvidia_driver: Option<(u32, u32)>,
+    /// Windows' own number for the driver, of any maker.
+    pub(crate) driver_raw: Option<String>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
 }
 
 #[cfg(windows)]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     use windows::Win32::{
         Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
         System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -208,9 +210,11 @@ fn facts() -> Facts {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
+                if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                    let umd = umd as u64;
+                    facts.driver_raw = Some([48, 32, 16, 0].map(|by| (umd >> by & 0xffff).to_string()).join("."));
+                    if desc.VendorId == 0x10de {
+                        facts.nvidia_driver = Some(nvidia_version(umd));
                     }
                 }
             }
@@ -224,7 +228,7 @@ fn facts() -> Facts {
 }
 
 #[cfg(not(windows))]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     Facts::default()
 }
 
@@ -1422,14 +1426,23 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+    let mut checks = quiet_checks(config, root, console, texture);
+    // (After the pagefile.)
+    let at = checks.iter().position(|check| check.id == "pagefile").map_or(checks.len(), |at| at + 1);
+    if let Some(check) = check_nvprofile(&facts(), &config.paths.larp_exe, root) {
+        checks.insert(at, check);
+    }
+    checks
+}
+
+/// The checks that start no program of ours.
+pub fn quiet_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
-    let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
-    checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));

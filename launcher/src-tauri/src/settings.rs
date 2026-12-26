@@ -117,7 +117,7 @@ pub fn definitions() -> Vec<Definition> {
         .collect()
 }
 
-fn entry(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn entry(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     if line.starts_with([';', '#', '[']) {
         return None;

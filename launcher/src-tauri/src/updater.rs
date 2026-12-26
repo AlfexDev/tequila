@@ -119,8 +119,29 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
+                (false, false) => compare_pre(&self.pre, &other.pre),
             })
+    }
+}
+
+/// The parts after the `-` one by one, numbers as numbers: `marc.4` is before `marc.10`.
+fn compare_pre(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    loop {
+        let order = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => Ordering::Less,
+            (_, None) => Ordering::Greater,
+            (Some(a), Some(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) => a.cmp(&b),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => a.cmp(b),
+            },
+        };
+        if order.is_ne() {
+            return order;
+        }
     }
 }
 
@@ -153,6 +174,10 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
         patch,
         pre,
     })
+}
+
+pub fn compare(a: &str, b: &str) -> Option<Ordering> {
+    Some(parse_semver(a)?.cmp(&parse_semver(b)?))
 }
 
 pub fn is_newer(current: &str, latest: &str) -> bool {
@@ -1189,6 +1214,8 @@ mod tests {
         assert!(is_newer("0.1.1", "0.2.0"));
         assert!(is_newer("0.1.1", "v0.2.0"));
         assert!(is_newer("0.2.9", "0.2.10"));
+        assert!(is_newer("0.7.2-marc.9", "0.7.2-marc.10"));
+        assert!(is_newer("0.7.2-marc.10", "0.7.2"));
         assert!(is_newer("0.2.0-beta.1", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.1.9"));
