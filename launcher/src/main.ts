@@ -78,6 +78,7 @@ import type {
   PathCheckState,
   Paths,
   PresetId,
+  ProblemReport,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
@@ -170,6 +171,8 @@ let updateChecking = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
+let reportBusy = false
+let lastReportName = ''
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
@@ -3381,6 +3384,7 @@ function renderConsole(): string {
           <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>Copy</span></button>
           <button type="button" class="btn sm" data-action="clear-logs">Clear</button>
           <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>Open Logs Folder</span></button>
+          <button type="button" class="btn sm" data-action="report-problem" title="Create a report zip with logs and crash records and copy it to the clipboard">${icons.report}<span>Report a problem</span></button>
           <button type="button" class="btn sm" data-action="support-bundle" title="Anonymized report to paste when asking for help: versions, hardware, settings, LARP_* values, and the last game session (key lines, every warning and error with its count, last 300 log lines)">${icons.copy}<span>Copy Support Bundle</span><span class="exp-badge">Experimental</span></button>
         </div>
       </div>
@@ -3800,6 +3804,7 @@ function renderPane(): void {
       pane.innerHTML = renderConsole()
       appendConsoleLines(logLines, true)
       wireConsoleScroll()
+      syncReportButtons()
       break
   }
 
@@ -5279,6 +5284,40 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
+    case 'report-problem': {
+      if (reportBusy) return
+      reportBusy = true
+      syncReportButtons()
+      try {
+        const report = await invoke<ProblemReport>('make_report')
+        lastReportName = report.name
+        try {
+          await invoke<void>('copy_report', { name: report.name })
+          setNotice(
+            'Report copied. Paste it in the chat with Ctrl+V.',
+            false,
+            [{ label: 'Show in folder', action: 'show-report', primary: true }],
+          )
+        } catch {
+          setNotice(
+            'Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.',
+            true,
+            [{ label: 'Show in folder', action: 'show-report', primary: true }],
+          )
+        }
+      } catch (error) {
+        setNotice(`Could not create report: ${error}`, true)
+      } finally {
+        reportBusy = false
+        syncReportButtons()
+      }
+      break
+    }
+    case 'show-report':
+      if (lastReportName) {
+        await invoke<void>('show_report', { name: lastReportName })
+      }
+      break
     case 'support-bundle': {
       const bundle = await invoke<SupportBundle>('support_bundle')
       let copied = true
@@ -6167,6 +6206,9 @@ function mountShell(): void {
         </nav>
 
         <div class="top-nav-right">
+          <button type="button" class="top-report-btn" data-action="report-problem" title="Create a report zip with logs and crash records and copy it to the clipboard">
+            ${icons.report}<span>Report a problem</span>
+          </button>
           <button type="button" class="top-fluxer-btn" data-action="open-link" data-link="fluxer" title="Fluxer Community — fluxer.gg/bRXXJq3X">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg><span>Fluxer</span>
           </button>
@@ -6244,6 +6286,16 @@ function mountShell(): void {
 }
 
 let hardwareAsked = false
+
+function syncReportButtons(): void {
+  const label = reportBusy ? 'Creating report…' : 'Report a problem'
+  document.querySelectorAll<HTMLButtonElement>('button[data-action="report-problem"]').forEach(btn => {
+    btn.disabled = reportBusy
+    btn.classList.toggle('is-busy', reportBusy)
+    const span = btn.querySelector('span')
+    if (span) span.textContent = label
+  })
+}
 
 /** Once is enough: neither the card nor the processor changes meanwhile. */
 async function detectHardware(): Promise<void> {

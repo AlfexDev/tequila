@@ -404,3 +404,16 @@ export interface TequilaImportReport {
   importedSections: string[]
   config: Config
 }
+
+export interface ReportEntry {
+  name: string
+  size: number
+}
+
+export interface ProblemReport {
+  name: string
+  size: number
+  files: ReportEntry[]
+  sessions: (number | null)[]
+  summary: string
+}

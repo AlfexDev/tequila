@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "أوقف هذا الخيار للعب بوحدة التحكم فقط. بدءًا من التشغيل التالي تتجاهل اللعبة لوحة المفاتيح والفأرة، ويبقى المؤشر حرًا للتطبيقات الأخرى.",
   "Aspect ratio": "نسبة العرض إلى الارتفاع",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "شكل الصورة. يضبط الدقة على أكبر حجم بهذا الشكل يناسب شاشتك. للعرض الفائق داخل نافذة، اضبط أيضًا وضع النافذة على وضع النافذة.",
+  "Report a problem": "الإبلاغ عن مشكلة",
+  "Creating report…": "جارٍ إنشاء التقرير…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "إنشاء ملف zip للتقرير يحتوي على السجلات وسجلات الأعطال ونسخه إلى الحافظة",
+  "Report copied. Paste it in the chat with Ctrl+V.": "تم نسخ التقرير. الصقه في الدردشة باستخدام Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "تم حفظ التقرير، لكن تعذر نسخه إلى الحافظة. افتح مجلده واسحبه إلى الدردشة.",
+  "Could not create report: {0}": "تعذر إنشاء التقرير: {0}",
+  "Show in folder": "إظهار في المجلد",
 } satisfies Record<string, string>

@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "Отключите, чтобы играть только с геймпадом. Со следующего запуска игра не реагирует на клавиатуру и мышь, а курсор свободен для других программ.",
   "Aspect ratio": "Соотношение сторон",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "Форма изображения. Выбирает наибольшее разрешение этой формы, которое помещается на экране. Для ultrawide в окне включите также оконный режим.",
+  "Report a problem": "Сообщить о проблеме",
+  "Creating report…": "Создание отчёта…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Создаёт zip-отчёт с журналами и записями о сбоях и копирует его в буфер обмена",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Отчёт скопирован. Вставьте его в чат с помощью Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Отчёт сохранён, но не удалось скопировать его в буфер обмена. Откройте папку и перетащите его в чат.",
+  "Could not create report: {0}": "Не удалось создать отчёт: {0}",
+  "Show in folder": "Показать в папке",
 } satisfies Record<string, string>

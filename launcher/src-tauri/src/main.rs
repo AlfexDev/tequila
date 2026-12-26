@@ -12,6 +12,7 @@ mod hardware;
 mod migrate;
 mod mods;
 mod native;
+mod pcinfo;
 mod pcsetup;
 #[cfg(windows)]
 mod platform {
@@ -27,8 +28,10 @@ mod process {
     include!("process.rs");
     mod tests_launch;
 }
+mod report;
 mod runtimes;
 mod saves;
+mod sessions;
 mod settings;
 mod share;
 mod support;
@@ -752,6 +755,46 @@ fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
     })())
 }
 
+/// Makes the zip of "Report a problem". It stays on this PC until the player pastes or sends it somewhere.
+#[tauri::command]
+async fn make_report(state: State<'_, Launcher>) -> Reply<report::Report> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+        let checks = {
+            let (config, root) = (config.clone(), runtime_root(&state, &config));
+            std::thread::spawn(move || {
+                let texture = settings::load(&config.paths.data_dir).ok().and_then(|values| values.get("texture_detail").cloned()).unwrap_or_default();
+                pcsetup::quiet_checks(&config, &root, &config.launch.console, &texture)
+            })
+        };
+        let hardware = hardware::detect();
+        let pc = pcinfo::look(&hardware, &config.paths.cache_dir);
+        let _settings = state.settings_io.lock().unwrap();
+        reply(report::make(&report::Request {
+            base: &state.base,
+            hardware: &hardware,
+            pc: &pc,
+            launch_env: &state.runner.last_launch_env(),
+            build_id: env!("TEQUILA_BUILD_ID"),
+            checks: checks.join().unwrap_or_default(),
+            anonymizer: &support::Anonymizer::from_env(),
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn copy_report(state: State<'_, Launcher>, name: String) -> Reply<()> {
+    reply(report::copy(&state.base, &name))
+}
+
+#[tauri::command]
+fn show_report(state: State<'_, Launcher>, name: String) -> Reply<()> {
+    reply(report::show(&state.base, &name))
+}
+
 /// The build's identity (`build.rs`), kept in the executable as
 /// `TEQUILA-BUILD-ID:<id>;`.
 #[used]
@@ -893,6 +936,9 @@ fn main() {
             install_update,
             open_logs,
             support_bundle,
+            make_report,
+            copy_report,
+            show_report,
             open_link,
             discord_rpc_status,
             open_discord_regions,

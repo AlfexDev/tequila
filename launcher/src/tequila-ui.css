@@ -551,7 +551,7 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
   gap: 8px;
 }
 
-:is(.top-fluxer-btn, .top-bmc-btn, .top-ver-btn) {
+:is(.top-report-btn, .top-fluxer-btn, .top-bmc-btn, .top-ver-btn) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -565,14 +565,41 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
   transition: background-color var(--t-fast), color var(--t-fast), filter var(--t-fast), transform var(--t-fast);
 }
 
-:is(.top-fluxer-btn, .top-bmc-btn) svg {
+:is(.top-report-btn, .top-fluxer-btn, .top-bmc-btn) svg {
   flex: none;
   width: 13px;
   height: 13px;
 }
 
-:is(.top-fluxer-btn, .top-bmc-btn, .top-ver-btn):active:not(:disabled) {
+:is(.top-report-btn, .top-fluxer-btn, .top-bmc-btn, .top-ver-btn):active:not(:disabled) {
   transform: scale(0.97);
+}
+
+.top-report-btn {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text-2);
+}
+
+.top-report-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.top-report-btn:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+:root[data-theme="sunset"] .top-report-btn {
+  background: #131a38;
+  box-shadow: inset 0 0 0 1px rgb(148 163 214 / 0.24);
+  color: #dce4fb;
+}
+
+:root[data-theme="sunset"] .top-report-btn:hover:not(:disabled) {
+  background: #1c264f;
+  color: #fff;
 }
 
 .top-fluxer-btn {
@@ -678,7 +705,7 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
 
 /* The two links are icons as long as the tabs need the room */
 @media (max-width: 1280px) {
-  :is(.top-fluxer-btn, .top-bmc-btn) span {
+  :is(.top-report-btn, .top-fluxer-btn, .top-bmc-btn) span {
     display: none;
   }
 
@@ -704,7 +731,7 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
   padding: 0 10px;
 }
 
-.top-nav:is([data-dense="2"], [data-dense="3"], [data-dense="4"]) :is(.top-fluxer-btn, .top-bmc-btn) span {
+.top-nav:is([data-dense="2"], [data-dense="3"], [data-dense="4"]) :is(.top-report-btn, .top-fluxer-btn, .top-bmc-btn) span {
   display: none;
 }
 
