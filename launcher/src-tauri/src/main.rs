@@ -9,7 +9,6 @@ mod discord_rpc;
 mod foreground;
 mod game_state;
 mod hardware;
-mod known;
 mod migrate;
 mod mods;
 mod native;
@@ -32,7 +31,6 @@ mod process {
 mod report;
 mod runtimes;
 mod saves;
-mod screenshots;
 mod sessions;
 mod settings;
 mod share;
@@ -370,7 +368,6 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("bmc", "https://buymeacoffee.com/recompdev"),
     ("kofi", "https://buymeacoffee.com/recompdev"),
     ("fluxer", "https://fluxer.gg/bRXXJq3X"),
-    ("report-issue", "https://github.com/recompdev/tequila/issues/new/choose"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("discord-dev", "https://discord.com/developers/applications"),
@@ -635,12 +632,11 @@ fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
     })())
 }
 
-/// Makes the zip of "Report a problem". It stays on this PC until the player sends it somewhere.
+/// Makes the zip of "Report a problem". It stays on this PC until the player pastes or sends it somewhere.
 #[tauri::command]
-async fn make_report(state: State<'_, Launcher>, category: String, comment: String, pictures: bool) -> Reply<report::Report> {
+async fn make_report(state: State<'_, Launcher>) -> Reply<report::Report> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let known = std::thread::spawn(known::list);
         let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
         let checks = {
             let (config, root) = (config.clone(), runtime_root(&state, &config));
@@ -651,7 +647,6 @@ async fn make_report(state: State<'_, Launcher>, category: String, comment: Stri
         };
         let hardware = hardware::detect();
         let pc = pcinfo::look(&hardware, &config.paths.cache_dir);
-        let known = known.join().map_err(|_| "Reading the known problems".to_owned())?;
         let _settings = state.settings_io.lock().unwrap();
         reply(report::make(&report::Request {
             base: &state.base,
@@ -659,16 +654,17 @@ async fn make_report(state: State<'_, Launcher>, category: String, comment: Stri
             pc: &pc,
             launch_env: &state.runner.last_launch_env(),
             build_id: env!("TEQUILA_BUILD_ID"),
-            category: &category,
-            comment: &comment,
-            pictures: pictures.then_some(&screenshots::list),
             checks: checks.join().unwrap_or_default(),
-            known: &known,
             anonymizer: &support::Anonymizer::from_env(),
         }))
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn copy_report(state: State<'_, Launcher>, name: String) -> Reply<()> {
+    reply(report::copy(&state.base, &name))
 }
 
 #[tauri::command]
@@ -818,6 +814,7 @@ fn main() {
             open_logs,
             support_bundle,
             make_report,
+            copy_report,
             show_report,
             open_link,
             discord_rpc_status,

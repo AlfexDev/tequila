@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "컨트롤러로만 플레이하려면 끄세요. 다음 시작부터 게임이 키보드와 마우스를 무시하고, 커서는 다른 앱에서 자유롭게 쓸 수 있습니다.",
   "Aspect ratio": "화면 비율",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "화면의 모양입니다. 해상도를 그 비율로 화면에 맞는 가장 큰 크기로 설정합니다. 창에서 울트라와이드로 하려면 창 모드도 켜세요.",
+  "Report a problem": "문제 신고",
+  "Creating report…": "리포트 생성 중…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "로그와 충돌 기록이 포함된 리포트 zip 파일을 만들어 클립보드에 복사합니다",
+  "Report copied. Paste it in the chat with Ctrl+V.": "리포트가 복사되었습니다. Ctrl+V로 채팅에 붙여넣으세요.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "리포트가 저장되었지만 클립보드에 복사하지 못했습니다. 폴더를 열어 채팅으로 끌어다 놓으세요.",
+  "Could not create report: {0}": "리포트를 만들 수 없습니다: {0}",
+  "Show in folder": "폴더에서 보기",
 } satisfies Record<string, string>

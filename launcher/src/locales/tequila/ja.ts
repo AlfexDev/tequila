@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "コントローラーだけで遊ぶ場合はオフにします。次回の起動からゲームはキーボードとマウスを無視し、カーソルは他のアプリで自由に使えます。",
   "Aspect ratio": "アスペクト比",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "画面の縦横比。その比率で画面に収まる最大の解像度を選びます。ウィンドウでウルトラワイドにするには、ウィンドウモードもウィンドウ表示にしてください。",
+  "Report a problem": "問題を報告",
+  "Creating report…": "レポートを作成中…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "ログとクラッシュ記録を含むレポート ZIP を作成してクリップボードにコピーします",
+  "Report copied. Paste it in the chat with Ctrl+V.": "レポートをコピーしました。Ctrl+V でチャットに貼り付けてください。",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "レポートは保存されましたが、クリップボードにコピーできませんでした。フォルダーを開いてチャットにドラッグしてください。",
+  "Could not create report: {0}": "レポートを作成できませんでした: {0}",
+  "Show in folder": "フォルダーに表示",
 } satisfies Record<string, string>

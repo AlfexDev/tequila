@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "Desative para jogar só com o controle. A partir do próximo início, o jogo ignora o teclado e o mouse, e o cursor fica livre para outros aplicativos.",
   "Aspect ratio": "Proporção da tela",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "Formato da imagem. Define a resolução como o maior tamanho desse formato que cabe na sua tela. Para ultrawide em janela, coloque também o jogo em modo janela.",
+  "Report a problem": "Relatar um problema",
+  "Creating report…": "Criando relatório…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Cria um zip de relatório com logs e registros de falhas e copia para a área de transferência",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Relatório copiado. Cole no chat com Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Relatório salvo, mas não foi possível copiar para a área de transferência. Abra a pasta e arraste-o para o chat.",
+  "Could not create report: {0}": "Não foi possível criar o relatório: {0}",
+  "Show in folder": "Mostrar na pasta",
 } satisfies Record<string, string>

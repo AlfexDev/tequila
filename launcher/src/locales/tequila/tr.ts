@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "Yalnızca oyun koluyla oynamak için kapatın. Bir sonraki başlatmadan itibaren oyun klavyeyi ve fareyi yok sayar, imleç diğer uygulamalar için serbest kalır.",
   "Aspect ratio": "En boy oranı",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "Görüntünün şekli. Çözünürlüğü, ekranınıza sığan bu şekildeki en büyük boyuta ayarlar. Pencerede ultra geniş için pencere modunu da seçin.",
+  "Report a problem": "Sorun bildir",
+  "Creating report…": "Rapor oluşturuluyor…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Günlükleri ve çökme kayıtlarını içeren bir rapor zip dosyası oluşturur ve panoya kopyalar",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Rapor kopyalandı. Ctrl+V ile sohbete yapıştırın.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Rapor kaydedildi ancak panoya kopyalanamadı. Klasörünü açıp sohbete sürükleyin.",
+  "Could not create report: {0}": "Rapor oluşturulamadı: {0}",
+  "Show in folder": "Klasörde göster",
 } satisfies Record<string, string>

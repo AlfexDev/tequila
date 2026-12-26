@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "Wyłącz, aby grać tylko kontrolerem. Od następnego uruchomienia gra ignoruje klawiaturę i mysz, a kursor pozostaje wolny dla innych aplikacji.",
   "Aspect ratio": "Proporcje obrazu",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "Kształt obrazu. Ustawia rozdzielczość na największy rozmiar o tym kształcie, który mieści się na ekranie. Dla ultrawide w oknie ustaw też tryb okienkowy.",
+  "Report a problem": "Zgłoś problem",
+  "Creating report…": "Tworzenie raportu…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Utwórz archiwum zip raportu z dziennikami i zapisami awarii i skopiuj je do schowka",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Raport skopiowany. Wklej go na czacie za pomocą Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Raport zapisany, ale nie udało się go skopiować do schowka. Otwórz jego folder i przeciągnij go na czat.",
+  "Could not create report: {0}": "Nie udało się utworzyć raportu: {0}",
+  "Show in folder": "Pokaż w folderze",
 } satisfies Record<string, string>

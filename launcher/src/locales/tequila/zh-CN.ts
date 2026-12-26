@@ -326,4 +326,11 @@ export default {
   "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "关闭后仅用手柄游玩。从下次启动起，游戏将忽略键盘和鼠标，光标可供其他应用使用。",
   "Aspect ratio": "宽高比",
   "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "画面的形状。将分辨率设为该比例下适合屏幕的最大尺寸。要在窗口中使用超宽屏，还需将窗口模式设为窗口化。",
+  "Report a problem": "报告问题",
+  "Creating report…": "正在生成报告…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "创建包含日志和崩溃记录的报告压缩包并复制到剪贴板",
+  "Report copied. Paste it in the chat with Ctrl+V.": "报告已复制。请使用 Ctrl+V 粘贴到聊天中。",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "报告已保存，但无法复制到剪贴板。请打开其文件夹并拖入聊天中。",
+  "Could not create report: {0}": "无法创建报告：{0}",
+  "Show in folder": "在文件夹中显示",
 } satisfies Record<string, string>

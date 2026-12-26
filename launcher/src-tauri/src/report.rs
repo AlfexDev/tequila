@@ -1,8 +1,8 @@
-//! "Report a problem": one zip with everything that helps to find what is wrong, for the player to put into the chat
-//! or a GitHub issue. It is made in the launcher's own folder and stays there: nothing is sent.
+//! "Report a problem": one zip with the support bundle, logs and crash records, ready to paste in chat.
+//! It is made in the launcher's own folder and stays there: nothing is sent.
 //!
 //! What names the player or the one PC is taken out of every file ([`support::Anonymizer`]), and no save, no memory
-//! dump and nothing made from the game's files ever goes in.
+//! dump, no screenshot and nothing made from the game's files ever goes in.
 
 use std::{
     collections::BTreeMap,
@@ -20,9 +20,9 @@ use crate::{
     bindings,
     config::Config,
     hardware::Hardware,
-    known, native,
+    native,
     pcinfo::{self, Module, Pc},
-    pcsetup, process, saves, screenshots,
+    pcsetup, process, saves,
     sessions::{self, Session},
     settings::{self, Values},
     support::{self, Anonymizer},
@@ -30,14 +30,6 @@ use crate::{
 };
 
 const FORMAT: u32 = 1;
-/// What the player can choose from.
-pub const CATEGORIES: [&str; 7] = ["crash", "wont-start", "low-fps", "looks-wrong", "sound", "controls", "other"];
-const LONGEST_COMMENT: usize = 4000;
-/// Pictures are left out beyond so many bytes, or so many: a chat takes 10 MB.
-const PICTURE_BYTES: usize = 7 << 20;
-const MOST_PICTURES: usize = 8;
-/// A picture of no session in the report still helps if it is this new.
-const NEW_PICTURE: u64 = 3 * 24 * 3600;
 const MOST_CRASHES: usize = 8;
 const STALL_LINES: usize = 300;
 const MOST_NATIVE_LOGS: usize = 4;
@@ -52,13 +44,8 @@ pub struct Request<'a> {
     pub pc: &'a Pc,
     pub launch_env: &'a [(String, String)],
     pub build_id: &'a str,
-    pub category: &'a str,
-    pub comment: &'a str,
-    /// Where to look for the player's pictures, if they are to go with it.
-    pub pictures: Option<&'a dyn Fn(&Path, &Values) -> Vec<screenshots::Picture>>,
     /// What PC Setup says.
     pub checks: Vec<pcsetup::Check>,
-    pub known: &'a known::List,
     pub anonymizer: &'a Anonymizer,
 }
 
@@ -75,10 +62,8 @@ pub struct Report {
     pub size: u64,
     /// Each file in it, with its size.
     pub files: Vec<Entry>,
-    pub known: Vec<known::Found>,
     /// When each session began, the newest first (seconds since 1970).
     pub sessions: Vec<Option<u64>>,
-    pub pictures: usize,
     /// The short text, for a chat.
     pub summary: String,
 }
@@ -220,11 +205,9 @@ impl Files {
         let part = to.with_extension("part");
         let write = || {
             let mut zip = zip::ZipWriter::new(fs::File::create(&part)?);
-            let options = zip::write::SimpleFileOptions::default().large_file(false);
+            let options = zip::write::SimpleFileOptions::default().large_file(false).compression_method(zip::CompressionMethod::Deflated);
             for (name, bytes) in &self.list {
-                // (A JPEG gets no smaller.)
-                let method = if name.ends_with(".jpg") { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
-                zip.start_file(name, options.compression_method(method))?;
+                zip.start_file(name, options)?;
                 zip.write_all(bytes)?;
             }
             zip.finish()?.sync_all()?;
@@ -248,7 +231,7 @@ fn is_report(name: &str) -> bool {
     name.strip_prefix(PREFIX).and_then(|rest| rest.strip_suffix(".zip")).is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
 }
 
-/// The report `name` in the launcher's folder, for showing it.
+/// The report `name` in the launcher's folder, for showing or copying it.
 pub fn path_of(base: &Path, name: &str) -> Result<PathBuf> {
     ensure!(is_report(name), "This is no report");
     let path = folder(base).join(name);
@@ -257,8 +240,6 @@ pub fn path_of(base: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn make(request: &Request) -> Result<Report> {
-    ensure!(CATEGORIES.contains(&request.category), "Unknown kind of problem");
-    let comment: String = request.comment.trim().chars().take(LONGEST_COMMENT).collect();
     let anonymizer = request.anonymizer;
     let logs = request.base.join("logs");
     let config = request.base.join("launcher-config.json").is_file().then(|| Config::load(request.base).ok()).flatten();
@@ -278,13 +259,11 @@ pub fn make(request: &Request) -> Result<Report> {
     let settings_text = title.as_ref().and_then(|title| text_of(&title.join("settings.ini"))).unwrap_or_default();
     let kept = (kept_settings(&settings_text), data.as_ref().and_then(|data| changed(&settings::path(data))));
 
-    // What is known of them already.
-    let asked: Vec<(BTreeMap<&'static str, Value>, String)> = all
+    let session_facts: Vec<BTreeMap<&'static str, Value>> = all
         .iter()
         .enumerate()
-        .map(|(n, session)| (facts(session, n == 0, request, config.as_ref(), &kept), session.lines().collect::<Vec<_>>().join("\n")))
+        .map(|(n, session)| facts(session, n == 0, request, config.as_ref(), &kept))
         .collect();
-    let found = request.known.find(&known::Question { sessions: &asked, category: request.category, comment: &comment, version: updater::CURRENT_VERSION });
 
     let mut files = Files { list: Vec::new() };
     for (n, session) in all.iter().enumerate() {
@@ -317,42 +296,13 @@ pub fn make(request: &Request) -> Result<Report> {
     let (summary, _) = support::collect(request.base, request.hardware, request.launch_env, request.build_id)?;
     files.text("summary.txt", &summary, anonymizer);
 
-    // The pictures, each under the session it was made in.
-    let mut shown: Vec<Vec<String>> = vec![Vec::new(); all.len()];
-    let mut pictures = 0;
-    if let (Some(data), Some(look)) = (&data, request.pictures) {
-        let mut bytes = 0;
-        for picture in look(data, &kept.0) {
-            let session = all.iter().position(|session| session.holds(picture.time));
-            if session.is_none() && picture.time + NEW_PICTURE < now() {
-                continue;
-            }
-            let Some(stem) = picture.path.file_stem().and_then(|stem| stem.to_str()) else { continue };
-            let Ok(jpeg) = screenshots::jpeg(&picture.path) else { continue };
-            if pictures == MOST_PICTURES || bytes + jpeg.len() > PICTURE_BYTES {
-                break;
-            }
-            bytes += jpeg.len();
-            pictures += 1;
-            let name = match session {
-                Some(session) => format!("screenshots/session-{}_{stem}.jpg", session + 1),
-                None => format!("screenshots/{stem}.jpg"),
-            };
-            if let Some(session) = session {
-                shown[session].push(name.clone());
-            }
-            files.list.push((name, jpeg));
-        }
-    }
-
     let (mods, proxies) = config.as_ref().map(modules).unwrap_or_default();
     let time = now();
     let told: Vec<Value> = all
         .iter()
-        .zip(&asked)
-        .zip(shown)
+        .zip(&session_facts)
         .enumerate()
-        .map(|(n, ((session, (facts, _)), screenshots))| {
+        .map(|(n, (session, facts))| {
             json!({
                 "id": n + 1,
                 "started": session.started().map(sessions::stamp),
@@ -366,7 +316,6 @@ pub fn make(request: &Request) -> Result<Report> {
                 "check": session.check_step(),
                 "facts": facts,
                 "log": format!("sessions/session-{}.log", n + 1),
-                "screenshots": screenshots,
             })
         })
         .collect();
@@ -375,8 +324,6 @@ pub fn make(request: &Request) -> Result<Report> {
     let mut about = Map::new();
     for (key, value) in [
         ("format", FORMAT.into()),
-        ("category", request.category.into()),
-        ("comment", comment.into()),
         ("created", sessions::stamp(time).into()),
         ("launcher", json!({ "version": updater::CURRENT_VERSION, "build": request.build_id })),
         (
@@ -393,8 +340,6 @@ pub fn make(request: &Request) -> Result<Report> {
         ("mods", serde_json::to_value(&mods)?),
         ("proxies", serde_json::to_value(&proxies)?),
         ("sessions", told.into()),
-        ("known", found.iter().map(|found| json!({ "id": found.id, "proven": found.proven, "session": found.session, "came_back": found.came_back })).collect()),
-        ("check", Value::Null),
     ] {
         about.insert(key.into(), clean(value, anonymizer));
     }
@@ -413,11 +358,114 @@ pub fn make(request: &Request) -> Result<Report> {
         name,
         size: fs::metadata(&path)?.len(),
         files: files.list.iter().map(|(name, bytes)| Entry { name: name.clone(), size: bytes.len() }).collect(),
-        known: found,
         sessions: all.iter().map(Session::started).collect(),
-        pictures,
         summary,
     })
+}
+
+/// Encodes a single absolute file path as a Windows `DROPFILES` (`CF_HDROP`) payload:
+/// 20-byte header (`pFiles = 20`, `pt = (0, 0)`, `fNC = 0`, `fWide = 1`) followed by UTF-16LE path and double NUL.
+fn dropfiles_bytes(path: &Path) -> Result<Vec<u8>> {
+    let abs = std::path::absolute(path).context("Resolving the report path")?;
+    let text = abs.to_str().context("The report path is not valid Unicode")?;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    ensure!(!text.contains('\0'), "The report path contains a NUL byte");
+    let mut bytes = Vec::with_capacity(20 + (text.len() + 2) * 2);
+    // DROPFILES { pFiles: u32, pt: POINT (2 * i32), fNC: BOOL (i32), fWide: BOOL (i32) }
+    bytes.extend_from_slice(&20u32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(&1i32.to_le_bytes());
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_HDROP,
+        },
+    };
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: only constructed after `OpenClipboard` succeeds.
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+
+    let payload = dropfiles_bytes(path)?;
+    // SAFETY: `GlobalAlloc` allocates movable zero-initialized memory owned by us until `SetClipboardData` succeeds.
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len()) }.context("Allocating clipboard memory")?;
+    let mut owned = true;
+    let result = (|| {
+        // SAFETY: `hglobal` is a valid movable allocation of at least `payload.len()` bytes.
+        unsafe {
+            let dst = GlobalLock(hglobal);
+            ensure!(!dst.is_null(), "Locking clipboard memory failed");
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.cast::<u8>(), payload.len());
+            let _ = GlobalUnlock(hglobal);
+        }
+
+        let mut last_error = None;
+        for attempt in 0..10 {
+            // SAFETY: `None` opens the clipboard associated with the current task.
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt + 1 < 10 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(error).context("Opening the clipboard");
+        }
+        let _guard = ClipboardGuard;
+
+        // SAFETY: clipboard is open on this thread.
+        unsafe {
+            EmptyClipboard().context("Clearing the clipboard")?;
+            SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hglobal.0))).context("Copying the report file to the clipboard")?;
+        }
+        // Windows owns `hglobal` once `SetClipboardData` succeeds.
+        owned = false;
+        Ok(())
+    })();
+
+    if owned {
+        // SAFETY: `SetClipboardData` did not take ownership, so free our allocation.
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn copy_file_to_clipboard(_path: &Path) -> Result<()> {
+    anyhow::bail!("Copying a report file to the clipboard is only supported on Windows")
+}
+
+/// Copies the report zip `name` to the Windows clipboard as a file (`CF_HDROP`).
+pub fn copy(base: &Path, name: &str) -> Result<()> {
+    let path = path_of(base, name)?;
+    copy_file_to_clipboard(&path)
 }
 
 /// Shows the report in its folder, ready to be dragged into a chat.
@@ -484,18 +532,14 @@ mod tests {
         (temp, anonymizer)
     }
 
-    fn make_for(base: &Path, anonymizer: &Anonymizer, category: &str, pictures: Option<&dyn Fn(&Path, &Values) -> Vec<screenshots::Picture>>) -> Result<Report> {
+    fn make_for(base: &Path, anonymizer: &Anonymizer) -> Result<Report> {
         make(&Request {
             base,
             hardware: &crate::hardware::detect(),
             pc: &Pc { gpu: Some("NVIDIA GeForce RTX 4060".into()), ..Pc::default() },
             launch_env: &[("LARP_DATA_DIR".into(), r"C:\Users\Jane Doe\data".into())],
             build_id: "b",
-            category,
-            comment: "  Jane Doe says: it stops. jane@doe.org  ",
-            pictures,
             checks: Vec::new(),
-            known: &known::built_in(),
             anonymizer,
         })
     }
@@ -516,14 +560,10 @@ mod tests {
     fn a_report_has_what_helps_and_nothing_that_names_the_player() {
         let (temp, anonymizer) = player();
         let base = temp.path();
-        let picture = |_: &Path, _: &Values| {
-            let path = base.join("Tequila_2026-12-26_19-30-02.png");
-            fs::write(&path, screenshots::PNG).unwrap();
-            vec![screenshots::Picture { path, time: sessions::time_in(&format!("{DAY}30:02Z")).unwrap() }]
-        };
-        let report = make_for(base, &anonymizer, "crash", Some(&picture)).unwrap();
+        let report = make_for(base, &anonymizer).unwrap();
         let files = opened(&path_of(base, &report.name).unwrap());
         for (name, bytes) in &files {
+            assert!(!name.starts_with("screenshots/"), "screenshots must not be included: {name}");
             let text = format!("{name}\n{}", String::from_utf8_lossy(bytes)).to_lowercase();
             for secret in ["jane", "janes-rig", "doe.org", "hunter2", "7cc23df", "the-save", "the-dump"] {
                 assert!(!text.contains(secret), "{secret} in {name}: {text}");
@@ -536,25 +576,20 @@ mod tests {
             assert!(files.contains_key(name), "{name}");
         }
         assert_eq!(files.len(), report.files.len());
+        let expected_summary = format!("{}\n", anonymizer.clean(&report.summary));
+        assert_eq!(String::from_utf8_lossy(&files["summary.txt"]), expected_summary);
         let about: Value = serde_json::from_slice(&files["report.json"]).unwrap();
-        assert_eq!((&about["format"], &about["category"]), (&json!(1), &json!("crash")));
-        assert_eq!(about["comment"], "<USER> says: it stops. <EMAIL>");
+        assert_eq!(about["format"], json!(1));
+        assert!(about.get("category").is_none() && about.get("comment").is_none() && about.get("known").is_none() && about.get("check").is_none());
         // The native game that ran without the launcher is the newest session, then the crash, then the good one.
         let told = |key: &str| about["sessions"].as_array().unwrap().iter().map(|s| s[key].clone()).collect::<Vec<_>>();
         assert_eq!(told("ending"), ["running", "crash", "closed"]);
         assert_eq!(told("build")[1], "bbbbbbbbbbbb-20261226000000");
         assert_eq!(told("exit_code")[1], "0x80000003");
         assert_eq!(told("started")[1], "2026-12-26T18:29:00Z");
-        #[cfg(windows)]
-        {
-            assert_eq!(told("screenshots")[1], json!(["screenshots/session-2_Tequila_2026-12-26_19-30-02.jpg"]));
-            assert!(files["screenshots/session-2_Tequila_2026-12-26_19-30-02.jpg"].starts_with(&[0xFF, 0xD8]));
-        }
+        assert!(about["sessions"][1].get("screenshots").is_none());
         assert_eq!(about["mods"][0]["name"], "<USER>.asi");
         assert_eq!((&about["proxies"][0]["name"], &about["proxies"][0]["where"]), (&json!("xinput1_4.dll"), &json!("beside tequila.exe")));
-        // The address is in crashes.log alone, and it is a known one.
-        assert_eq!((report.known[0].id.as_str(), report.known[0].proven, report.known[0].session), ("rays-off-crash", true, 2));
-        assert_eq!(about["known"][0]["id"], "rays-off-crash");
         assert!(String::from_utf8_lossy(&files["settings/launch.json"]).contains("<path>"));
         // What it was made from is as it was.
         assert_eq!(fs::read(base.join("data").join(saves::TITLE).join("saves").join("SGTA50000")).unwrap(), b"THE-SAVE");
@@ -563,10 +598,9 @@ mod tests {
     #[test]
     fn a_first_start_without_anything_can_be_reported_too() {
         let temp = tempfile::tempdir().unwrap();
-        let report = make_for(temp.path(), &Anonymizer::new(None, None), "wont-start", None).unwrap();
-        assert!(report.known.is_empty() && report.sessions.is_empty() && report.pictures == 0);
+        let report = make_for(temp.path(), &Anonymizer::new(None, None)).unwrap();
+        assert!(report.sessions.is_empty());
         assert_eq!(report.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["report.json", "summary.txt"]);
-        assert!(make_for(temp.path(), &Anonymizer::new(None, None), "money", None).is_err());
     }
 
     #[test]
@@ -583,6 +617,70 @@ mod tests {
         assert!(path_of(temp.path(), "tequila-report-20261226-100024.zip").is_ok());
         for name in ["mine.zip", "tequila-report-20261226-100010.zip", r"..\..\x.zip", r"tequila-report-..\x.zip"] {
             assert!(path_of(temp.path(), name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn copy_rejects_non_report_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let reports = folder(temp.path());
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(reports.join("mine.zip"), "x").unwrap();
+        for name in ["mine.zip", r"..\..\x.zip", "tequila-report-20261226-100024.zip"] {
+            assert!(copy(temp.path(), name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn dropfiles_bytes_encodes_header_and_double_nul_utf16() {
+        #[cfg(windows)]
+        assert_eq!(std::mem::size_of::<windows::Win32::UI::Shell::DROPFILES>(), 20);
+        let raw = Path::new(r"\\?\C:\Temp\tequila-report-20261226-120000.zip");
+        let bytes = dropfiles_bytes(raw).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 20);
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
+        let units: Vec<u16> = bytes[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let expected: Vec<u16> = r"C:\Temp\tequila-report-20261226-120000.zip".encode_utf16().chain([0, 0]).collect();
+        assert_eq!(units, expected);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "writes to the system clipboard"]
+    fn copy_report_puts_hdrop_on_clipboard() {
+        use windows::Win32::System::{
+            DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+            Memory::{GlobalLock, GlobalUnlock},
+            Ole::CF_HDROP,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let reports = folder(temp.path());
+        fs::create_dir_all(&reports).unwrap();
+        let name = "tequila-report-20261226-120000.zip";
+        let path = reports.join(name);
+        fs::write(&path, b"PK").unwrap();
+        copy(temp.path(), name).unwrap();
+        unsafe {
+            OpenClipboard(None).unwrap();
+            let handle = GetClipboardData(CF_HDROP.0 as u32).unwrap();
+            let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u8;
+            assert!(!ptr.is_null());
+            let offset = u32::from_le_bytes(std::slice::from_raw_parts(ptr, 4).try_into().unwrap()) as usize;
+            let wide = ptr.add(offset).cast::<u16>();
+            let mut len = 0;
+            while *wide.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+            let _ = GlobalUnlock(hglobal);
+            let _ = CloseClipboard();
+            let expected = std::path::absolute(&path).unwrap();
+            let expected = expected.to_str().unwrap().strip_prefix(r"\\?\").unwrap_or(expected.to_str().unwrap());
+            assert_eq!(text, expected);
         }
     }
 
@@ -608,11 +706,7 @@ mod tests {
             pc: &pcinfo::look(&hardware, &base),
             launch_env: &[],
             build_id: env!("TEQUILA_BUILD_ID"),
-            category: "crash",
-            comment: "",
-            pictures: Some(&screenshots::list),
             checks: Vec::new(),
-            known: &known::built_in(),
             anonymizer: &Anonymizer::from_env(),
         })
         .unwrap();
@@ -620,6 +714,5 @@ mod tests {
         for file in &report.files {
             println!("{:>9} {}", file.size, file.name);
         }
-        println!("{:?}", report.known);
     }
 }

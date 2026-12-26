@@ -207,10 +207,6 @@ macro_rules! rule {
 }
 
 impl Session {
-    pub fn lines(&self) -> impl DoubleEndedIterator<Item = &str> {
-        self.text.lines().chain(self.crashes.iter().map(String::as_str))
-    }
-
     pub fn started(&self) -> Option<u64> {
         self.text.lines().find_map(time_in)
     }

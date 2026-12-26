@@ -176,10 +176,6 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     })
 }
 
-pub fn compare(a: &str, b: &str) -> Option<Ordering> {
-    Some(parse_semver(a)?.cmp(&parse_semver(b)?))
-}
-
 pub fn is_newer(current: &str, latest: &str) -> bool {
     match (parse_semver(current), parse_semver(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
