@@ -1,5 +1,16 @@
 # Changelog — Tequila
 
+## v0.7.2-marc.6 (2026-12-26) — One-click "Report a problem" button
+
+> Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
+
+**How it was tested:** the launcher frontend build, `--locked` backend tests, a real-log privacy scan, and Windows clipboard (`CF_HDROP`) verification all passed locally. Pasting the copied `.zip` directly into Fluxer and running the game were not tested on this PC — please try `Ctrl+V` in Fluxer after clicking **Report a problem**.
+
+### Added
+- **One-click "Report a problem" button** (in the top bar from any tab and next to **Copy Support Bundle** in **Console**): creates a single anonymized `.zip` in `logs\reports\` and copies it to the Windows clipboard as a file, ready to paste in chat with `Ctrl+V`. No form, no questions, no screenshots, and nothing is sent automatically. If copying fails, a **Show in folder** button lets you drag the file into chat instead.
+- **What the zip contains:** `summary.txt` (the same anonymized content as **Copy Support Bundle**), `report.json` (launcher/engine versions, hardware, PC Setup checks, mods/proxies, session summaries), condensed recent game and shader-prepare logs, native logs, recent crash and stall records (`crashes.log`, `stalls.log`), and sanitized settings (`settings.ini`, `launch.json`, `bindings.ini`). User names, profile paths, PC name, emails, tokens, and controller serials are stripped; saves, memory dumps, and screenshots are never included.
+- Translations for all 14 launcher languages.
+
 ## v0.7.2-marc.5 (2026-12-26) — Native start crash, Resizable BAR check, black shadows and fog
 
 > Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
