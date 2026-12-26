@@ -1,5 +1,40 @@
 # Changelog — Tequila
 
+## v0.7.2-marc.5 (2026-12-26) — Native start crash, Resizable BAR check, black shadows and fog
+
+> Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
+
+**How it was tested:** the fixes passed our automated tests, but we did not try this build in the game ourselves. The author of the black shadows fix did try that fix in the game. If something is wrong, please report it with your log.
+
+**The first Native start after this update can take longer**, because more shaders are prepared before you play. You can press **Play now** at any time.
+
+### Fixed
+- **Native crashed a few seconds into the start with ray tracing off** (error `0x80000003`), and the launcher went back to Classic (#55, #59).
+- **Native refused some NVIDIA cards that can run it**, with a message that they lack Resizable BAR. The check now asks NVIDIA's driver itself, and the message says what it answered.
+- **Windows 10, and Windows 11 before 24H2:** Tequila now asks Windows for the memory Native needs (#61). See below for what you have to turn on.
+- **Black shadows on the Series S profile** (by ssobii2, #57): places without direct sunlight were almost completely black.
+- **Fog and clouds** (reported with the fix by Stervakim, #91): part of their light went into the wrong textures.
+- **Stutter in the first Native session:** marc.3 and marc.4 came without the list of shaders to prepare before you play, so a first session could stutter. The list, the one from the official 0.7.1, is back.
+
+### Low FPS, or "Classic" instead of Native?
+Native needs Resizable BAR.
+- **Windows 11 24H2 or newer:** turn on Resizable BAR in your BIOS.
+- **Windows 10, or Windows 11 before 24H2:** turn on Resizable BAR in your BIOS, and also Developer Mode in Windows (Settings, "For developers"). This is new and not confirmed on a real Windows 10 PC yet.
+- **Card or board without Resizable BAR:** the game uses Classic. In marc.3 Native ran there out of system memory, at about 7-15 FPS.
+
+### Experimental: Native without Resizable BAR
+For players whose graphics card or board has no Resizable BAR and who get Classic today.
+- **To try it:** open Command Prompt, run `setx LARP_PC_RENDER_SHARED 1`, then close the launcher completely and start it again.
+- **To go back to Classic:** run `setx LARP_PC_RENDER_SHARED 0` and restart the launcher.
+- It has only been measured in a small benchmark and has not been tried in the game yet, so expect problems. It also uses more system memory.
+
+### Known problems
+- **Bright squares on dark ground** or in reflections (#71): the cause is not known yet.
+- **Native without Resizable BAR** is experimental and off by default (see above).
+
+### Build
+- Built with full optimisation again (fat LTO), as marc.3 and the official releases are. The difference in FPS was not measured.
+
 ## v0.7.2-marc.4 (2026-12-26) — Streamline/NGX/NVAPI IAT routing, ReBAR diagnostics, F9 CPU %, DLSS/RR sync, input mod compat & CI speedup
 
 > Pre-release community build (`0.7.2-marc.4` per SemVer 2.0, strictly `< 0.7.2` and `> 0.7.2-marc.3`).

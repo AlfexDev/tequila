@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       lto:
-        description: 'LTO mode override (auto: thin if tag contains -marc, else fat)'
+        description: 'LTO mode override (auto: fat, as every published build; thin is for tests)'
         required: false
         type: choice
         default: auto
@@ -56,8 +56,6 @@ jobs:
 
           if [[ "$INPUT_LTO" == "thin" || "$INPUT_LTO" == "fat" ]]; then
             lto="$INPUT_LTO"
-          elif [[ "$tag" == *-marc* ]]; then
-            lto="thin"
           else
             lto="fat"
           fi
@@ -269,6 +267,9 @@ jobs:
   build-classic:
     needs: [prepare, build-native]
     runs-on: windows-latest
+    env:
+      # The list of pipelines the official 0.7.1 carries (83,596), for tequila.exe to have them compiled before play.
+      PIPELINES_SHA256: 7EC51EE355F48CF09155FC08D20CC3EFD96481B589F6C39910FA0D0A05DE95DB
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -315,12 +316,26 @@ jobs:
           name: native-bin
           path: target/native/x86_64-pc-windows-msvc/release
 
+      - name: Unpack the list of pipelines
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $list = Join-Path $env:RUNNER_TEMP 'render.pipelines'
+          $packed = [IO.File]::OpenRead((Join-Path $env:GITHUB_WORKSPACE '.github\native-pipelines.gz'))
+          try {
+            $unzip = [IO.Compression.GZipStream]::new($packed, [IO.Compression.CompressionMode]::Decompress)
+            $file = [IO.File]::Create($list)
+            try { $unzip.CopyTo($file) } finally { $file.Dispose(); $unzip.Dispose() }
+          } finally { $packed.Dispose() }
+          $hash = (Get-FileHash -LiteralPath $list -Algorithm SHA256).Hash
+          if ($hash -ne $env:PIPELINES_SHA256) { throw "The list of pipelines is not the expected one: SHA256 $hash." }
+          "TEQUILA_NATIVE_LIST=$list" >> $env:GITHUB_ENV
+
       - name: Build classic tequila.exe
         shell: pwsh
         env:
           BUILD_ID: ${{ needs.prepare.outputs.build_id }}
           LTO: ${{ needs.prepare.outputs.lto }}
-          TEQUILA_NATIVE_LIST: ${{ env.TEQUILA_NATIVE_LIST }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -382,6 +397,8 @@ jobs:
           $env:TEQUILA_BUILD_ID = $env:BUILD_ID
           if (-not $env:TEQUILA_BUILD_ID) { throw 'BUILD_ID env var is empty.' }
 
+          if (-not $env:TEQUILA_NATIVE_LIST) { throw 'TEQUILA_NATIVE_LIST env var is empty.' }
+
           $ErrorActionPreference = 'Continue'
           cargo build --release --locked -p larp --features native-pack --target $targetTriple
           if ($LASTEXITCODE -ne 0) { throw "Classic build failed with exit code $LASTEXITCODE." }
@@ -391,6 +408,21 @@ jobs:
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
             throw "Missing classic executable at '$exe'."
           }
+
+          # The build's packed copy of the list (apps/larp/build.rs) unpacks to the list and stands in tequila.exe.
+          $latin = [Text.Encoding]::GetEncoding(28591)
+          $program = $latin.GetString([IO.File]::ReadAllBytes($exe))
+          $carried = $false
+          $copies = Get-ChildItem -Path (Join-Path $targetDir "$targetTriple\release\build\larp-*\out\render.pipelines.z") -File -ErrorAction SilentlyContinue
+          foreach ($copy in $copies) {
+            $bytes = [IO.File]::ReadAllBytes($copy.FullName)
+            if (-not $bytes.Length -or $program.IndexOf($latin.GetString($bytes), [StringComparison]::Ordinal) -lt 0) { continue }
+            $unzip = [IO.Compression.DeflateStream]::new([IO.MemoryStream]::new($bytes), [IO.Compression.CompressionMode]::Decompress)
+            try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($unzip)) } finally { $unzip.Dispose() }
+            if ($hash -eq $env:PIPELINES_SHA256) { $carried = $true }
+          }
+          if (-not $carried) { throw 'tequila.exe does not carry the list of pipelines.' }
+          Write-Host 'tequila.exe carries the list of pipelines.'
 
       - name: Upload classic binaries, shaders, and Agility SDK
         uses: actions/upload-artifact@v4
