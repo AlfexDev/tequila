@@ -22,6 +22,7 @@ pub mod program;
 mod quiet;
 mod reads;
 mod saves;
+pub mod story_events;
 pub(crate) mod pool_size;
 mod services;
 mod shield;
