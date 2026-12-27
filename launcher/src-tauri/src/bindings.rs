@@ -62,7 +62,7 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "RightStickMouse",
 ];
 
-/// Lines only the game's own menus write; the launcher has no control for them.
+/// Settings from the game's menus or an imported profile with no launcher control.
 const GAMES_OWN: &[&str] = &[
     "Walk",
     "WalkScale",
@@ -71,6 +71,10 @@ const GAMES_OWN: &[&str] = &[
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
+    // Newer VODKA profiles copied by Import from VODKA (recompdev/tequila PR #70).
+    "GasRiseMs",
+    "GasFallMs",
+    "AircraftTenkeyless",
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -99,8 +103,11 @@ pub struct Bindings {
     /// Lines the game's own menus write (`Walk`, `Horn`, ...), plus unrecognized third-party `Key = Value` lines (e.g. TrueKeys).
     pub others: Vec<(String, String)>,
     /// Non-`Key = Value` lines (e.g. `[Section]` headers, `;` comments) preserved so third-party `bindings.ini` files load safely.
-    #[serde(default)]
     pub extra_lines: Vec<String>,
+    /// Parts of a known action that only a mod can interpret.
+    pub extra_keys: BTreeMap<String, Vec<String>>,
+    #[serde(skip_deserializing)]
+    pub warnings: Vec<String>,
 }
 
 impl Default for Bindings {
@@ -165,6 +172,8 @@ impl Default for Bindings {
             keys,
             others: Vec::new(),
             extra_lines: Vec::new(),
+            extra_keys: BTreeMap::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -296,7 +305,9 @@ fn canonical_action(name: &str) -> Option<&'static str> {
         .find(|candidate| candidate.eq_ignore_ascii_case(name))
 }
 
-pub fn parse(text: &str) -> Result<Bindings> {
+// Third-party bindings support adapted from Ememas07/tequila (GPL-3.0-or-later).
+// Keep strict validation for launcher edits. The compatibility switch only affects file reads.
+fn parse_file(text: &str, compat: bool) -> Result<Bindings> {
     let defaults = Bindings::default();
     let mut b = Bindings {
         sensitivity: 0.135,
@@ -316,119 +327,74 @@ pub fn parse(text: &str) -> Result<Bindings> {
             .collect(),
         others: Vec::new(),
         extra_lines: Vec::new(),
+        extra_keys: BTreeMap::new(),
+        warnings: Vec::new(),
     };
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
-    for raw_line in text.lines() {
-        let trimmed_raw = raw_line.trim();
-        if trimmed_raw.is_empty() || trimmed_raw.starts_with('#') {
+    let mut in_section = false;
+    for (index, raw_line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line_no = index + 1;
+        let raw = raw_line.trim();
+        if raw.is_empty() || raw.starts_with('#') {
             continue;
         }
-        if trimmed_raw.starts_with(';') || (trimmed_raw.starts_with('[') && trimmed_raw.ends_with(']')) {
-            b.extra_lines.push(trimmed_raw.to_owned());
+        if raw.starts_with('[') || raw.starts_with(';') || !raw.contains('=') {
+            ensure!(compat, "bindings.ini line {line_no}: expected Key = Value");
+            in_section |= raw.starts_with('[');
+            b.extra_lines.push(raw.to_owned());
             continue;
         }
-        let line = trimmed_raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        // Tequila writes no sections, so each one belongs to another tool: its
+        // keys stay there untouched, even if they are named like ours.
+        if in_section {
+            b.extra_lines.push(raw.to_owned());
             continue;
         }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            b.extra_lines.push(trimmed_raw.to_owned());
-            continue;
-        };
+        let (lhs, rhs) = raw.split_once('=').unwrap();
         let key = lhs.trim();
-        let val = rhs.split(';').next().unwrap_or("").trim();
-        if key.eq_ignore_ascii_case("Enabled") {
-            let _ = parse_flag(val);
-            continue;
-        }
-        if key.eq_ignore_ascii_case("Sensitivity") {
-            if let Some(parsed) = val
-                .parse::<f32>()
-                .ok()
-                .filter(|v: &f32| v.is_finite() && *v > 0.0)
-            {
-                b.sensitivity = parsed;
+        let val = rhs.split(['#', ';']).next().unwrap_or("").trim();
+        let action = canonical_action(key);
+        let valid = match key.to_ascii_lowercase().as_str() {
+            "enabled" => continue,
+            "sensitivity" => val.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 5.0).map(|v| b.sensitivity = v),
+            "aimsensitivity" => val.parse::<f32>().ok().filter(|v| (0.00005..=0.05).contains(v)).map(|v| b.aim_sensitivity = v),
+            "nativeaim" => parse_flag(val).map(|v| b.native_aim = v),
+            "inverty" => parse_flag(val).map(|v| b.invert_y = v),
+            "menumouse" => parse_flag(val).map(|v| b.menu_mouse = v),
+            "prompts" => normalize_prompts(val).map(|v| b.prompts = v.into()),
+            "keyboarddriving" => parse_flag(val).map(|v| b.keyboard_driving = v),
+            "vehicleautocenter" => normalize_auto_center(val).map(|v| b.vehicle_auto_center = v.into()),
+            "nativeactions" => parse_flag(val).map(|v| b.native_actions = v),
+            "wheelweaponswitch" => parse_flag(val).map(|v| b.wheel_weapon_switch = v),
+            "sprintmode" => normalize_sprint_mode(val).map(|v| b.sprint_mode = v.into()),
+            _ => {
+                if let Some(name) = GAMES_OWN.iter().find(|name| name.eq_ignore_ascii_case(key)) {
+                    b.others.push(((*name).to_owned(), val.to_owned()));
+                    continue;
+                }
+                if action.is_none() {
+                    ensure!(compat, "bindings.ini line {line_no}: unknown binding '{key}'");
+                    // Lines kept verbatim follow all launcher controls.
+                    if raw.contains([';', '#']) || key.is_empty() {
+                        b.extra_lines.push(raw.to_owned());
+                    } else {
+                        b.others.push((key.to_owned(), val.to_owned()));
+                    }
+                    continue;
+                }
+                Some(())
             }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("AimSensitivity") {
-            if let Some(parsed) = val
-                .parse::<f32>()
-                .ok()
-                .filter(|v: &f32| v.is_finite() && *v > 0.0)
-            {
-                b.aim_sensitivity = parsed;
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("NativeAim") {
-            if let Some(v) = parse_flag(val) {
-                b.native_aim = v;
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("InvertY") {
-            if let Some(v) = parse_flag(val) {
-                b.invert_y = v;
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("MenuMouse") {
-            if let Some(v) = parse_flag(val) {
-                b.menu_mouse = v;
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("Prompts") {
-            if let Some(v) = normalize_prompts(val) {
-                b.prompts = v.to_owned();
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("KeyboardDriving") {
-            if let Some(v) = parse_flag(val) {
-                b.keyboard_driving = v;
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("VehicleAutoCenter") {
-            if let Some(v) = normalize_auto_center(val) {
-                b.vehicle_auto_center = v.to_owned();
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("NativeActions") {
-            if let Some(v) = parse_flag(val) {
-                b.native_actions = v;
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("WheelWeaponSwitch") {
-            if let Some(v) = parse_flag(val) {
-                b.wheel_weapon_switch = v;
-            }
-            continue;
-        }
-        if key.eq_ignore_ascii_case("SprintMode") {
-            if let Some(v) = normalize_sprint_mode(val) {
-                b.sprint_mode = v.to_owned();
-            }
-            continue;
-        }
-        if let Some(name) = GAMES_OWN.iter().find(|name| name.eq_ignore_ascii_case(key)) {
-            b.others.push(((*name).to_owned(), val.to_owned()));
-            continue;
-        }
-        let Some(action) = canonical_action(key) else {
-            if !key.is_empty() {
-                b.others.push((key.to_owned(), val.to_owned()));
-            }
-            continue;
         };
+        if valid.is_none() {
+            ensure!(compat, "bindings.ini line {line_no}: invalid {key}");
+            b.warnings.push(format!("Line {line_no} has an invalid {key} value. Saving will use the displayed value."));
+        }
+        let Some(action) = action else { continue };
         seen_actions.insert(action);
         let entry = b.keys.entry(action.to_owned()).or_default();
         if is_unbound(val) {
             entry.clear();
+            b.extra_keys.remove(action);
             continue;
         }
         for part in val.split(',') {
@@ -436,6 +402,9 @@ pub fn parse(text: &str) -> Result<Bindings> {
                 continue;
             }
             let Ok(norm) = normalize_key(part) else {
+                ensure!(compat, "bindings.ini line {line_no}: invalid key");
+                b.extra_keys.entry(action.into()).or_default().push(part.trim().to_owned());
+                b.warnings.push(format!("Line {line_no} contains a custom {action} binding. It will be preserved."));
                 continue;
             };
             if !entry.iter().any(|k| k.eq_ignore_ascii_case(&norm)) {
@@ -503,7 +472,11 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
             && !name.contains(['\n', '\r', '#', '='])
             && !value.contains(['\n', '\r', '#'])
     });
-    b.extra_lines.retain(|line| !line.contains(['\n', '\r']));
+    b.extra_lines.retain(|line| !line.contains(['\n', '\r', '\0']));
+    b.extra_keys.retain(|action, tokens| {
+        tokens.retain(|token| !token.contains(['\n', '\r', '\0', ',']));
+        ACTION_KEYS.contains(&action.as_str()) && !tokens.is_empty()
+    });
     Ok(b)
 }
 
@@ -528,14 +501,9 @@ pub fn format_ini(b: &Bindings) -> String {
     for (name, value) in &b.others {
         out.push_str(&format!("{name} = {value}\n"));
     }
-    for line in &b.extra_lines {
-        out.push_str(&format!("{line}\n"));
-    }
-
     let write_action = |out: &mut String, action: &str, write_none: bool| {
-        if let Some(list) = b.keys.get(action)
-            && !list.is_empty()
-        {
+        let list = b.keys.get(action).into_iter().chain(b.extra_keys.get(action)).flatten().map(String::as_str).collect::<Vec<_>>();
+        if !list.is_empty() {
             out.push_str(&format!("{action} = {}\n", list.join(", ")));
         } else if write_none {
             out.push_str(&format!("{action} = none\n"));
@@ -586,15 +554,19 @@ pub fn format_ini(b: &Bindings) -> String {
     ] {
         write_action(&mut out, action, false);
     }
+    for line in &b.extra_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
     out
 }
 
-pub fn load(path: &Path) -> Result<BindingsPayload> {
+pub fn load(path: &Path, compat: bool) -> Result<BindingsPayload> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(BindingsPayload {
             path: path.to_owned(),
             exists: true,
-            bindings: parse(&text)?,
+            bindings: parse_file(&text, compat)?,
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BindingsPayload {
             path: path.to_owned(),
@@ -619,6 +591,38 @@ pub fn save(path: &Path, bindings: Bindings) -> Result<BindingsPayload> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> Result<Bindings> {
+        parse_file(text, true)
+    }
+
+    #[test]
+    fn custom_entries_survive_a_launcher_edit_in_their_own_sections() {
+        let input = "\u{feff}MoveUp=W, CustomKey\nNativeAim=oops\n[TrueKeys]\nEnabled = 1\nINPUT_JUMP = Space ; note\n[Other]\nINPUT_JUMP = F\n";
+        assert!(parse_file(input, false).is_err());
+        let mut b = parse(input).unwrap();
+        assert_eq!(b.warnings.len(), 2);
+        b.keys.insert("MoveUp".into(), vec!["Up".into()]);
+        let saved = format_ini(&validate_and_normalize(b).unwrap());
+        assert!(saved.contains("MoveUp = Up, CustomKey\n"));
+        assert!(saved.ends_with("[TrueKeys]\nEnabled = 1\nINPUT_JUMP = Space ; note\n[Other]\nINPUT_JUMP = F\n"));
+        assert_eq!(format_ini(&parse(&saved).unwrap()), saved);
+    }
+
+    #[test]
+    fn foreign_section_keys_never_replace_tequilas_own() {
+        let own = "Sensitivity = 2\nNativeAim = 0\nMoveUp = W\nA = Space\n";
+        let section = "[Mod]\nEnabled = 0\nSensitivity = 99\nNativeAim = 1\nMoveUp = Up\nA = nonsense\nFocus = 3 ; note\n";
+        let expected = parse(own).unwrap();
+        let b = parse(&format!("{own}{section}")).unwrap();
+        assert!(b.warnings.is_empty());
+        assert_eq!(b.extra_lines, section.lines().collect::<Vec<_>>());
+        let without_section = Bindings { extra_lines: expected.extra_lines.clone(), ..b.clone() };
+        assert_eq!(without_section, expected);
+        let saved = format_ini(&b);
+        assert!(saved.ends_with(section));
+        assert_eq!(parse(&saved).unwrap(), b);
+    }
 
     #[test]
     fn default_bindings_roundtrip_and_preserve_rockstar_pc_defaults() {
@@ -664,6 +668,7 @@ mod tests {
             "# comment",
             "Sensitivity = 0.14",
             "MoveUp = W",
+            "MoveDown = S, UnknownToken",
             "A = Space, Enter",
             "; semicolon comment",
             "[TrueKeys]",
@@ -675,7 +680,6 @@ mod tests {
         lines.push("INPUT_SELECT_NEXT_WEAPON = WheelDown @ INPUT_JUMP");
         lines.push("INPUT_VEH_ACCELERATE = none, W");
         lines.push("BadTokenLine = W, WheelDown @ INPUT_JUMP");
-        lines.push("MoveDown = S, UnknownToken");
         let text = lines.join("\n");
         let parsed = parse(&text).expect("TrueKeys-style bindings.ini must parse");
         assert_eq!(parsed.keys["MoveUp"], vec!["W"]);
@@ -683,16 +687,28 @@ mod tests {
         assert!(parsed.extra_lines.contains(&"; semicolon comment".to_owned()));
         assert!(parsed.extra_lines.contains(&"[TrueKeys]".to_owned()));
         assert!(parsed.extra_lines.contains(&"Focus CapsLock Mouse4".to_owned()));
-        assert!(
-            parsed
-                .others
-                .iter()
-                .any(|(k, v)| k == "INPUT_SELECT_NEXT_WEAPON" && v == "WheelDown @ INPUT_JUMP")
-        );
+        assert!(parsed.extra_lines.iter().any(|line| line == "INPUT_SELECT_NEXT_WEAPON = WheelDown @ INPUT_JUMP"));
         let saved = format_ini(&validate_and_normalize(parsed).unwrap());
         assert!(saved.contains("[TrueKeys]\n"));
         assert!(saved.contains("Focus CapsLock Mouse4\n"));
         assert!(saved.contains("INPUT_SELECT_NEXT_WEAPON = WheelDown @ INPUT_JUMP\n"));
+    }
+
+    #[test]
+    fn imported_vodka_driving_options_survive_a_key_edit() {
+        let mut b = parse("GasRiseMs = 0\nGasFallMs = 250\nAircraftTenkeyless = 1\nMoveUp = W\n").unwrap();
+        b.keys.insert("MoveUp".into(), vec!["I".into()]);
+        let saved = format_ini(&validate_and_normalize(b).unwrap());
+        let reloaded = parse(&saved).unwrap();
+        assert_eq!(reloaded.keys["MoveUp"], ["I"]);
+        assert_eq!(
+            reloaded.others,
+            [
+                ("GasRiseMs".into(), "0".into()),
+                ("GasFallMs".into(), "250".into()),
+                ("AircraftTenkeyless".into(), "1".into()),
+            ]
+        );
     }
 
     #[test]

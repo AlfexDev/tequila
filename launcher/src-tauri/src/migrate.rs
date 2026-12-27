@@ -282,9 +282,21 @@ pub fn inspect_vodka_profile(
     }
 }
 
+/// A link or junction could pull in files from outside the profile.
+fn ensure_not_linked(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(!crate::saves::linked(&meta), "Cannot import linked entry {}", path.display());
+    }
+    Ok(())
+}
+
 fn copy_tree_clean(from: &Path, to: &Path) -> Result<u64> {
+    ensure_not_linked(from)?;
     fs::create_dir_all(to)
         .with_context(|| format!("Creating directory {}", to.display()))?;
+    let src = fs::canonicalize(from)?;
+    let dst = fs::canonicalize(to)?;
+    ensure!(!src.starts_with(&dst) && !dst.starts_with(&src), "Source and destination folders overlap");
     let mut copied = 0u64;
     for entry in fs::read_dir(from)
         .with_context(|| format!("Reading directory {}", from.display()))?
@@ -296,12 +308,12 @@ fn copy_tree_clean(from: &Path, to: &Path) -> Result<u64> {
             continue;
         }
         let target = to.join(&name);
-        if entry.file_type()?.is_dir() {
+        let meta = fs::symlink_metadata(entry.path())?;
+        ensure!(!crate::saves::linked(&meta), "Cannot import linked entry {}", entry.path().display());
+        if meta.is_dir() {
             copied += copy_tree_clean(&entry.path(), &target)?;
         } else {
-            fs::copy(entry.path(), &target).with_context(|| {
-                format!("Copying {} to {}", entry.path().display(), target.display())
-            })?;
+            copy_import_file(&entry.path(), &target)?;
             copied += 1;
         }
     }
@@ -332,6 +344,20 @@ fn timestamp_slug() -> String {
     format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
+/// The active bindings may live in the game folder, while an import always
+/// installs a private copy in the profile. Preserve both if they differ.
+fn backup_bindings(active: &Path, tequila_base: &Path, backup_dir: &Path) -> Result<()> {
+    let local = tequila_base.join("bindings.ini");
+    if local.is_file() {
+        copy_import_file(&local, &backup_dir.join("bindings.ini"))?;
+    }
+    if active.is_file() && canonical_or_owned(active) != canonical_or_owned(&local) {
+        let name = if local.is_file() { "active-bindings.ini" } else { "bindings.ini" };
+        copy_import_file(active, &backup_dir.join(name))?;
+    }
+    Ok(())
+}
+
 fn backup_tequila_profile(tequila_base: &Path, current_config: &Config) -> Result<PathBuf> {
     let stamp = timestamp_slug();
     let mut backup_dir = tequila_base.join(format!("backup-before-vodka-import-{stamp}"));
@@ -345,7 +371,7 @@ fn backup_tequila_profile(tequila_base: &Path, current_config: &Config) -> Resul
 
     let cfg_file = tequila_base.join("launcher-config.json");
     if cfg_file.is_file() {
-        fs::copy(&cfg_file, backup_dir.join("launcher-config.json"))?;
+        copy_import_file(&cfg_file, &backup_dir.join("launcher-config.json"))?;
     }
 
     let existing_bindings = bindings::resolve_path(
@@ -353,9 +379,7 @@ fn backup_tequila_profile(tequila_base: &Path, current_config: &Config) -> Resul
         &current_config.paths.game_dir,
         tequila_base,
     );
-    if existing_bindings.is_file() {
-        fs::copy(&existing_bindings, backup_dir.join("bindings.ini"))?;
-    }
+    backup_bindings(&existing_bindings, tequila_base, &backup_dir)?;
 
     let teq_data = if current_config.paths.data_dir.as_os_str().is_empty() {
         tequila_base.join("data")
@@ -366,10 +390,10 @@ fn backup_tequila_profile(tequila_base: &Path, current_config: &Config) -> Resul
         for title in title_dirs(&teq_data) {
             let src_title = teq_data.join(&title);
             let dst_title = backup_dir.join("data").join(&title);
+            ensure_not_linked(&src_title)?;
             let settings_file = src_title.join("settings.ini");
             if settings_file.is_file() {
-                fs::create_dir_all(&dst_title)?;
-                fs::copy(&settings_file, dst_title.join("settings.ini"))?;
+                copy_import_file(&settings_file, &dst_title.join("settings.ini"))?;
             }
             for sub in ["saves", "storage"] {
                 let sub_dir = src_title.join(sub);
@@ -457,7 +481,7 @@ pub fn import_from_vodka(
             if src_ini.is_file() {
                 let dst_title = teq_data_dir.join(title);
                 fs::create_dir_all(&dst_title)?;
-                fs::copy(&src_ini, dst_title.join("settings.ini")).with_context(|| {
+                copy_import_file(&src_ini, &dst_title.join("settings.ini")).with_context(|| {
                     format!("Copying {}", src_ini.display())
                 })?;
                 settings_copied += 1;
@@ -477,7 +501,7 @@ pub fn import_from_vodka(
         fs::create_dir_all(tequila_base)?;
         let dst_bindings = tequila_base.join("bindings.ini");
         if canonical_or_owned(&src_bindings) != canonical_or_owned(&dst_bindings) {
-            fs::copy(&src_bindings, &dst_bindings).with_context(|| {
+            copy_import_file(&src_bindings, &dst_bindings).with_context(|| {
                 format!("Copying {}", src_bindings.display())
             })?;
         }
@@ -539,6 +563,7 @@ pub fn import_from_vodka(
     })
 }
 
+// Adapted from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TequilaImportOptions {
@@ -580,76 +605,6 @@ pub struct TequilaInstallPreview {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AutoShaderImportReport {
-    pub imported: bool,
-    pub files_copied: u64,
-    pub bytes_copied: u64,
-    pub source: Option<PathBuf>,
-    pub summary: String,
-}
-
-impl AutoShaderImportReport {
-    pub fn skipped() -> Self {
-        Self {
-            imported: false,
-            files_copied: 0,
-            bytes_copied: 0,
-            source: None,
-            summary: String::new(),
-        }
-    }
-}
-
-/// Logs an auto-shader migration line to stderr and best-effort to `<base>/logs/launcher.log`.
-pub fn log_auto_shader(base: &Path, message: &str) {
-    use std::io::Write;
-    let line = format!("[launcher] auto-import-shaders: {message}");
-    eprintln!("{line}");
-    let logs_dir = base.join("logs");
-    if fs::create_dir_all(&logs_dir).is_ok()
-        && let Ok(mut file) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs_dir.join("launcher.log"))
-    {
-        let _ = writeln!(file, "{line}");
-    }
-}
-
-/// Copies `src` to `dst` atomically via `<dst>.part` + rename, removing `.part` on error.
-pub(crate) fn atomic_copy_file(src: &Path, dst: &Path) -> Result<u64> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Creating directory {}", parent.display()))?;
-    }
-    let mut part_name = dst
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "file".into());
-    part_name.push(".part");
-    let part = dst.with_file_name(part_name);
-
-    let copied = fs::copy(src, &part).with_context(|| {
-        format!("Copying {} to {}", src.display(), part.display())
-    });
-    let bytes = match copied {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = fs::remove_file(&part);
-            return Err(err);
-        }
-    };
-    if let Err(err) = fs::rename(&part, dst) {
-        let _ = fs::remove_file(&part);
-        return Err(err).with_context(|| {
-            format!("Renaming {} to {}", part.display(), dst.display())
-        });
-    }
-    Ok(bytes)
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TequilaImportReport {
     pub files_copied: u64,
     pub backup_path: PathBuf,
@@ -658,7 +613,7 @@ pub struct TequilaImportReport {
 }
 
 /// Drop-in mod / VISE / plugin host files at a TEQUILA install root that are safe to copy.
-/// Core executables and runtimes (`tequila.exe`, `tequila-launcher.exe`, `native/`, `D3D12/`, etc.) are never touched.
+/// Core executables and runtime libraries (`tequila.exe`, `tequila-launcher.exe`, `native/`, `D3D12/`, etc.) are never touched.
 const TEQUILA_ROOT_MOD_FILES: &[&str] = &[
     "xinput1_4.dll",
     "vise_core.dll",
@@ -674,7 +629,7 @@ const TEQUILA_ROOT_MOD_FILES: &[&str] = &[
 const TEQUILA_ROOT_MOD_DIRS: &[&str] = &["plugins", "scripts", "packages", "profiles", "ultrawide"];
 
 /// Default previous `%APPDATA%\app.tequila.launcher` profile if present and distinct from `current_base`.
-pub fn default_tequila_dir(current_base: &Path, _current_install: Option<&Path>) -> Option<PathBuf> {
+fn default_tequila_dir(current_base: &Path) -> Option<PathBuf> {
     let appdata = env::var_os("APPDATA").map(PathBuf::from)?;
     let candidate = appdata.join("app.tequila.launcher");
     if candidate.is_dir() && canonical_or_owned(&candidate) != canonical_or_owned(current_base) {
@@ -688,6 +643,7 @@ fn is_tequila_install_root(dir: &Path) -> bool {
     dir.join("tequila.exe").is_file()
         || dir.join("tequila-launcher.exe").is_file()
         || dir.join("mods").is_dir()
+        || dir.join("native").join("render.pack").is_file()
         || dir.join("tequila-portable.txt").is_file()
 }
 
@@ -695,7 +651,7 @@ fn resolve_tequila_layout(input: &Path) -> (PathBuf, Option<PathBuf>, PathBuf, O
     let cfg_path = input.join("launcher-config.json");
     let loaded_cfg = fs::read(&cfg_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok());
+        .and_then(|bytes| Config::parse_saved(&bytes).ok());
 
     let is_install = is_tequila_install_root(input);
     let install_dir = if is_install {
@@ -752,62 +708,27 @@ fn read_exact_head<const N: usize>(path: &Path) -> Option<[u8; N]> {
 }
 
 /// Checks whether `<native_dir>/render.pack` is whole and compatible with the current game build.
-/// Allows a valid `HUSTLER2` `render.pack` without `.from` (matching `apps/larp/src/native/making.rs`).
-/// When `.from` is present, validates build hash, step version, and byte length, returning the card kind.
-fn is_compatible_native_pack_checked(
-    native_dir: &Path,
-) -> std::result::Result<(u64, Vec<PathBuf>, Option<String>), String> {
+/// Any maker digest is accepted because `making.rs` handles `There::Older` packs incrementally.
+fn is_compatible_native_pack(native_dir: &Path) -> Option<(u64, Vec<PathBuf>)> {
     let pack = native_dir.join("render.pack");
-    if !pack.is_file() {
-        return Err("missing native/render.pack".to_owned());
-    }
-    let head: [u8; 8] = read_exact_head(&pack)
-        .ok_or_else(|| "could not read 8-byte header of native/render.pack".to_owned())?;
-    if &head != NATIVE_PACK_TAG {
-        return Err("native/render.pack missing HUSTLER2 magic".to_owned());
-    }
-    let len = fs::metadata(&pack)
-        .map_err(|e| format!("could not stat native/render.pack: {e}"))?
-        .len();
     let from = native_dir.join("render.pack.from");
-    let mut files = vec![pack];
-    let card_kind = match fs::read_to_string(&from) {
-        Ok(note) => {
-            let first = note.lines().next().unwrap_or_default();
-            let parts: Vec<&str> = first.split_whitespace().collect();
-            if parts.len() < 4 {
-                return Err(format!(
-                    "render.pack.from has {} fields (expected >= 4)",
-                    parts.len()
-                ));
-            }
-            if parts[0] != crate::native::BUILD {
-                return Err(format!(
-                    "render.pack.from build mismatch (got {}, expected {})",
-                    parts[0],
-                    crate::native::BUILD
-                ));
-            }
-            if parts[2] != NATIVE_PACK_STEP_VERSION {
-                return Err(format!(
-                    "render.pack.from step version mismatch (got {}, expected {})",
-                    parts[2], NATIVE_PACK_STEP_VERSION
-                ));
-            }
-            if parts[3] != len.to_string() {
-                return Err(format!(
-                    "render.pack.from length mismatch (got {}, actual {})",
-                    parts[3], len
-                ));
-            }
-            let kind = parts[1].to_owned();
-            files.push(from);
-            Some(kind)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("could not read render.pack.from: {err}")),
-    };
-    let mut total_bytes = len;
+    let head: [u8; 8] = read_exact_head(&pack)?;
+    if &head != NATIVE_PACK_TAG {
+        return None;
+    }
+    let len = fs::metadata(&pack).ok()?.len();
+    let note = fs::read_to_string(&from).ok()?;
+    let first = note.lines().next().unwrap_or_default();
+    let parts: Vec<&str> = first.split_whitespace().collect();
+    if parts.len() < 4
+        || parts[0] != crate::native::BUILD
+        || parts[2] != NATIVE_PACK_STEP_VERSION
+        || parts[3] != len.to_string()
+    {
+        return None;
+    }
+    let mut total_bytes = len + fs::metadata(&from).ok()?.len();
+    let mut files = vec![pack, from];
     let pipelines = native_dir.join("render.pipelines");
     if pipelines.is_file()
         && let Ok(meta) = fs::metadata(&pipelines)
@@ -818,16 +739,11 @@ fn is_compatible_native_pack_checked(
         files.push(pipelines);
         let p_from = native_dir.join("render.pipelines.from");
         if p_from.is_file() {
+            total_bytes = total_bytes.saturating_add(fs::metadata(&p_from).ok()?.len());
             files.push(p_from);
         }
     }
-    Ok((total_bytes, files, card_kind))
-}
-
-fn is_compatible_native_pack(native_dir: &Path) -> Option<(u64, Vec<PathBuf>)> {
-    is_compatible_native_pack_checked(native_dir)
-        .ok()
-        .map(|(bytes, files, _)| (bytes, files))
+    Some((total_bytes, files))
 }
 
 /// Reads the PE `TimeDateStamp` + `SizeOfImage` stamp from `<install_dir>/native/D3D12/D3D12Core.dll`
@@ -857,57 +773,57 @@ fn d3d12_core_stamp(install_dir: &Path) -> Option<[u8; 8]> {
 /// Checks whether `<src_cache>/pipelines/pc/{pipelines.bin, pipelines.list}` exist, have identical
 /// `HPCPIPE1` 64-byte headers, and match the destination `D3D12Core.dll` stamp when known.
 /// Path-specific `ready-*.bin` / `finished-*.bin` markers are never copied.
-fn is_compatible_native_pipelines_checked(
-    src_cache: &Path,
-    dst_install: Option<&Path>,
-) -> std::result::Result<(u64, PathBuf), String> {
-    let pc_dir = src_cache.join("pipelines").join("pc");
+fn is_compatible_native_pipelines(src_cache: &Path, dst_install: Option<&Path>) -> Option<(u64, PathBuf)> {
+    let pc_dir = crate::native::pipelines(src_cache);
     let bin = pc_dir.join("pipelines.bin");
     let list = pc_dir.join("pipelines.list");
-    if !bin.is_file() || !list.is_file() {
-        return Err("missing pipelines.bin or pipelines.list".to_owned());
-    }
-    let bin_len = fs::metadata(&bin)
-        .map_err(|e| format!("could not stat pipelines.bin: {e}"))?
-        .len();
-    let list_len = fs::metadata(&list)
-        .map_err(|e| format!("could not stat pipelines.list: {e}"))?
-        .len();
+    let bin_len = fs::metadata(&bin).ok()?.len();
+    let list_len = fs::metadata(&list).ok()?.len();
     if bin_len <= NATIVE_PIPELINE_HEAD_LEN as u64 || list_len <= NATIVE_PIPELINE_HEAD_LEN as u64 {
-        return Err(format!(
-            "pipelines.bin ({bin_len} B) or pipelines.list ({list_len} B) shorter than header"
-        ));
+        return None;
     }
-    let bin_head: [u8; NATIVE_PIPELINE_HEAD_LEN] = read_exact_head(&bin)
-        .ok_or_else(|| "could not read 64-byte header of pipelines.bin".to_owned())?;
-    let list_head: [u8; NATIVE_PIPELINE_HEAD_LEN] = read_exact_head(&list)
-        .ok_or_else(|| "could not read 64-byte header of pipelines.list".to_owned())?;
-    if &bin_head[..8] != NATIVE_PIPELINE_CACHE_TAG {
-        return Err("pipelines.bin missing HPCPIPE1 magic".to_owned());
-    }
-    if bin_head != list_head {
-        return Err("pipelines.bin and pipelines.list 64-byte headers do not match".to_owned());
+    let bin_head: [u8; NATIVE_PIPELINE_HEAD_LEN] = read_exact_head(&bin)?;
+    let list_head: [u8; NATIVE_PIPELINE_HEAD_LEN] = read_exact_head(&list)?;
+    if &bin_head[..8] != NATIVE_PIPELINE_CACHE_TAG || bin_head != list_head {
+        return None;
     }
     if let Some(inst) = dst_install
         && let Some(stamp) = d3d12_core_stamp(inst)
         && bin_head[32..40] != stamp
     {
-        return Err("pipelines.bin D3D12Core.dll stamp does not match destination".to_owned());
-    }
-    Ok((bin_len.saturating_add(list_len), pc_dir))
-}
-
-fn is_compatible_native_pipelines(src_cache: &Path, dst_install: Option<&Path>) -> Option<(u64, PathBuf)> {
-    is_compatible_native_pipelines_checked(src_cache, dst_install).ok()
-}
-
-fn compatible_classic_shaders(src_cache: &Path) -> Option<(usize, u64, PathBuf)> {
-    let shaders_dir = src_cache.join("shaders");
-    if !shaders_dir.is_dir() {
         return None;
     }
-    let (_, files, bytes) = count_tree_stats(&shaders_dir);
-    (files > 0).then_some((files, bytes, shaders_dir))
+    Some((bin_len.saturating_add(list_len), pc_dir))
+}
+
+// Classic uses 32-byte content keys split into a two-digit bucket and a
+// 62-digit file. The runtime validates the key, translator identity and digest.
+// `open`: also look into each one. A cache holds hundreds of thousands, and to
+// open them takes minutes, so what is only shown goes by names and sizes.
+fn compatible_classic_shaders(src_cache: &Path, open: bool) -> (Vec<PathBuf>, u64) {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let hex = |entry: &fs::DirEntry, n| {
+        let name = entry.file_name();
+        name.to_str().is_some_and(|s| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let Ok(buckets) = fs::read_dir(src_cache.join("shaders")) else { return (files, bytes) };
+    for bucket in buckets.flatten() {
+        if !hex(&bucket, 2) || !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(bucket.path()) else { continue };
+        for entry in entries.flatten() {
+            if hex(&entry, 62) && entry.file_type().is_ok_and(|t| t.is_file())
+                && let Ok(meta) = entry.metadata()
+                && meta.len() > 44 && (!open || read_exact_head::<4>(&entry.path()).as_ref() == Some(b"VSH5"))
+            {
+                bytes += meta.len();
+                files.push(PathBuf::from(bucket.file_name()).join(entry.file_name()));
+            }
+        }
+    }
+    (files, bytes)
 }
 
 fn resolve_tequila_cache_dir(input: &Path, teq_cfg: Option<&Config>) -> PathBuf {
@@ -968,8 +884,9 @@ fn inspect_compatible_shaders(
             bytes = bytes.saturating_add(pso_bytes);
             parts.push(format!("Native pipelines ({})", format_bytes_short(pso_bytes)));
         }
-        if let Some((sh_files, sh_bytes, _)) = compatible_classic_shaders(src_cache) {
-            files += sh_files;
+        let (classic, sh_bytes) = compatible_classic_shaders(src_cache, false);
+        if !classic.is_empty() {
+            files += classic.len();
             bytes = bytes.saturating_add(sh_bytes);
             parts.push(format!("Classic shaders ({})", format_bytes_short(sh_bytes)));
         }
@@ -1016,7 +933,7 @@ pub fn inspect_tequila_install(
     let auto_detected = custom_dir.is_none();
     let candidate = custom_dir
         .map(Path::to_owned)
-        .or_else(|| default_tequila_dir(tequila_base, tequila_install_dir))
+        .or_else(|| default_tequila_dir(tequila_base))
         .unwrap_or_default();
 
     if candidate.as_os_str().is_empty() || !candidate.is_dir() {
@@ -1049,17 +966,17 @@ pub fn inspect_tequila_install(
     let (source_dir, install_dir, data_dir, teq_cfg) = resolve_tequila_layout(&candidate);
     let src_cache_dir = resolve_tequila_cache_dir(&source_dir, teq_cfg.as_ref());
     let teq_base_c = canonical_or_owned(tequila_base);
-    let teq_data_c = canonical_or_owned(tequila_data_dir);
+    let default_data = tequila_base.join("data");
+    let dst_data = if tequila_data_dir.as_os_str().is_empty() { &default_data } else { tequila_data_dir };
     let src_c = canonical_or_owned(&source_dir);
-    let data_c = canonical_or_owned(&data_dir);
-    let same_data_dir = src_c == teq_base_c || data_c == teq_data_c;
+    let same_data_dir = src_c == teq_base_c || canonical_or_owned(&data_dir) == canonical_or_owned(dst_data);
     let same_install_dir = match (&install_dir, tequila_install_dir) {
         (Some(src_inst), Some(dst_inst)) => canonical_or_owned(src_inst) == canonical_or_owned(dst_inst),
         (None, _) => true,
         (Some(_), None) => false,
     };
     let dst_cache_fallback = tequila_base.join("cache");
-    let dst_cache = tequila_cache_dir.unwrap_or(&dst_cache_fallback);
+    let dst_cache = tequila_cache_dir.filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(&dst_cache_fallback);
     let same_cache_dir = canonical_or_owned(&src_cache_dir) == canonical_or_owned(dst_cache);
 
     let mut save_slots = 0usize;
@@ -1146,11 +1063,74 @@ pub fn inspect_tequila_install(
     }
 }
 
+/// Stage on the destination volume. Neither a failed copy nor an existing hard
+/// link can truncate a live file or change the previous installation.
+fn staged_file(src: &Path, dst: &Path) -> Result<tempfile::NamedTempFile> {
+    ensure_not_linked(src)?;
+    let dir = dst.parent().context("Missing import destination folder")?;
+    fs::create_dir_all(dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    let mut input = fs::File::open(src).with_context(|| format!("Opening {}", src.display()))?;
+    let len = input.metadata()?.len();
+    ensure!(std::io::copy(&mut input, &mut staged)? == len && input.metadata()?.len() == len,
+        "Source changed while importing {}", src.display());
+    Ok(staged)
+}
+
+fn copy_import_file(src: &Path, dst: &Path) -> Result<()> {
+    staged_file(src, dst)?.persist(dst).with_context(|| format!("Installing {}", dst.display()))?;
+    Ok(())
+}
+
+/// Stage both halves before publishing a pack or a pipeline cache.
+fn copy_shader_files(files: &[PathBuf], dir: &Path) -> Result<(u64, u64)> {
+    let mut pending = Vec::new();
+    let mut bytes = 0;
+    for src in files {
+        let dst = dir.join(src.file_name().context("Missing shader file name")?);
+        let file = staged_file(src, &dst)?;
+        bytes += file.as_file().metadata()?.len();
+        pending.push((file, dst));
+    }
+    let files = pending.len() as u64;
+    for (file, dst) in pending {
+        file.persist(&dst).with_context(|| format!("Installing {}", dst.display()))?;
+    }
+    Ok((files, bytes))
+}
+
+fn pipeline_pair(dir: &Path) -> [PathBuf; 2] {
+    [dir.join("pipelines.bin"), dir.join("pipelines.list")]
+}
+
+// Use the same allowlist for backup and import, including native mods and proxy DLLs.
+fn copy_tequila_mods(from: &Path, to: &Path) -> Result<u64> {
+    let mut copied = 0;
+    for name in ["mods", "native/mods"].into_iter().chain(TEQUILA_ROOT_MOD_DIRS.iter().copied()) {
+        let dir = from.join(name);
+        if dir.is_dir() {
+            if name == "native/mods" {
+                ensure_not_linked(&from.join("native"))?;
+            }
+            copied += copy_tree_clean(&dir, &to.join(name))?;
+        }
+    }
+    for name in TEQUILA_ROOT_MOD_FILES {
+        let path = from.join(name);
+        if path.is_file() {
+            copy_import_file(&path, &to.join(name))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 fn backup_tequila_for_tequila_import(
     tequila_base: &Path,
     dst_install: Option<&Path>,
     current_config: &Config,
-    backup_mods: bool,
+    options: &TequilaImportOptions,
+    dst_cache: &Path,
 ) -> Result<PathBuf> {
     let stamp = timestamp_slug();
     let mut backup_dir = tequila_base.join(format!("backup-before-tequila-import-{stamp}"));
@@ -1164,7 +1144,7 @@ fn backup_tequila_for_tequila_import(
 
     let cfg_file = tequila_base.join("launcher-config.json");
     if cfg_file.is_file() {
-        fs::copy(&cfg_file, backup_dir.join("launcher-config.json"))?;
+        copy_import_file(&cfg_file, &backup_dir.join("launcher-config.json"))?;
     }
 
     let existing_bindings = bindings::resolve_path(
@@ -1172,9 +1152,7 @@ fn backup_tequila_for_tequila_import(
         &current_config.paths.game_dir,
         tequila_base,
     );
-    if existing_bindings.is_file() {
-        fs::copy(&existing_bindings, backup_dir.join("bindings.ini"))?;
-    }
+    backup_bindings(&existing_bindings, tequila_base, &backup_dir)?;
 
     let teq_data = if current_config.paths.data_dir.as_os_str().is_empty() {
         tequila_base.join("data")
@@ -1185,12 +1163,12 @@ fn backup_tequila_for_tequila_import(
         for title in title_dirs(&teq_data) {
             let src_title = teq_data.join(&title);
             let dst_title = backup_dir.join("data").join(&title);
+            ensure_not_linked(&src_title)?;
             if let Ok(entries) = fs::read_dir(&src_title) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if is_settings_file(&path) {
-                        fs::create_dir_all(&dst_title)?;
-                        fs::copy(&path, dst_title.join(entry.file_name()))?;
+                        copy_import_file(&path, &dst_title.join(entry.file_name()))?;
                     }
                 }
             }
@@ -1203,11 +1181,26 @@ fn backup_tequila_for_tequila_import(
         }
     }
 
-    if backup_mods
-        && let Some(install) = dst_install
-        && install.join("mods").is_dir()
-    {
-        let _ = copy_tree_clean(&install.join("mods"), &backup_dir.join("mods"))?;
+    if let Some(install) = dst_install {
+        if options.mods {
+            copy_tequila_mods(install, &backup_dir)?;
+        }
+        if options.shaders {
+            for name in ["render.pack", "render.pack.from", "render.pipelines", "render.pipelines.from"] {
+                let src = install.join("native").join(name);
+                if src.is_file() {
+                    ensure_not_linked(&install.join("native"))?;
+                    copy_import_file(&src, &backup_dir.join("native").join(name))?;
+                }
+            }
+            for name in ["pipelines.bin", "pipelines.list"] {
+                let src = crate::native::pipelines(dst_cache).join(name);
+                if src.is_file() {
+                    let to = crate::native::pipelines(&backup_dir.join("cache"));
+                    copy_import_file(&src, &to.join(name))?;
+                }
+            }
+        }
     }
 
     Ok(backup_dir)
@@ -1220,7 +1213,7 @@ fn backup_tequila_for_tequila_import(
 /// - **Automatic backup**: backs up existing files to
 ///   `<tequila_base>/backup-before-tequila-import-<timestamp>` before writing.
 /// - **Core runtimes & identity preserved**: never copies `tequila.exe`, `tequila-launcher.exe`,
-///   `native/`, `D3D12/`, `shader-replace/`, or `SDL3.dll`, and preserves current `larpExe`,
+///   native runtime libraries, `D3D12/`, `shader-replace/`, or `SDL3.dll`, and preserves current `larpExe`,
 ///   `dataDir`, `cacheDir`, `shaderReplace`, and `theme`.
 pub fn import_from_tequila(
     tequila_base: &Path,
@@ -1252,7 +1245,8 @@ pub fn import_from_tequila(
     let teq_data_c = canonical_or_owned(&teq_data_dir);
     let src_root_c = canonical_or_owned(&resolved_root);
     let src_data_c = canonical_or_owned(&src_data_dir);
-    let same_data_dir = src_root_c == teq_base_c || src_data_c == teq_data_c;
+    ensure!(src_root_c != teq_base_c, "Select a previous TEQUILA folder, not the active profile");
+    let same_data_dir = src_data_c == teq_data_c;
     let dst_cache_dir = if current_config.paths.cache_dir.as_os_str().is_empty() {
         tequila_base.join("cache")
     } else {
@@ -1287,7 +1281,8 @@ pub fn import_from_tequila(
         tequila_base,
         Some(&dst_install_dir),
         &current_config,
-        options.mods,
+        options,
+        &dst_cache_dir,
     )?;
 
     let mut files_copied = 0u64;
@@ -1321,30 +1316,7 @@ pub fn import_from_tequila(
     if options.mods && !same_install_dir
         && let Some(src_install) = src_install_dir.as_deref()
     {
-        let mut mod_copied = 0u64;
-        let src_mods = src_install.join("mods");
-        if src_mods.is_dir() {
-            mod_copied += copy_tree_clean(&src_mods, &dst_install_dir.join("mods"))?;
-        }
-        let src_native_mods = src_install.join("native").join("mods");
-        if src_native_mods.is_dir() {
-            mod_copied += copy_tree_clean(&src_native_mods, &dst_install_dir.join("native").join("mods"))?;
-        }
-        for name in TEQUILA_ROOT_MOD_FILES {
-            let src_file = src_install.join(name);
-            if src_file.is_file() {
-                fs::create_dir_all(&dst_install_dir)?;
-                fs::copy(&src_file, dst_install_dir.join(name))
-                    .with_context(|| format!("Copying {}", src_file.display()))?;
-                mod_copied += 1;
-            }
-        }
-        for name in TEQUILA_ROOT_MOD_DIRS {
-            let src_dir = src_install.join(name);
-            if src_dir.is_dir() {
-                mod_copied += copy_tree_clean(&src_dir, &dst_install_dir.join(name))?;
-            }
-        }
+        let mod_copied = copy_tequila_mods(src_install, &dst_install_dir)?;
         if mod_copied > 0 {
             files_copied += mod_copied;
             imported_sections.push(format!("Mods & plugins ({mod_copied} files)"));
@@ -1362,7 +1334,7 @@ pub fn import_from_tequila(
                     let path = entry.path();
                     if is_settings_file(&path) {
                         fs::create_dir_all(&dst_title)?;
-                        fs::copy(&path, dst_title.join(entry.file_name()))
+                        copy_import_file(&path, &dst_title.join(entry.file_name()))
                             .with_context(|| format!("Copying {}", path.display()))?;
                         settings_copied += 1;
                     }
@@ -1382,7 +1354,7 @@ pub fn import_from_tequila(
         fs::create_dir_all(tequila_base)?;
         let dst_bindings = tequila_base.join("bindings.ini");
         if canonical_or_owned(&src_bindings) != canonical_or_owned(&dst_bindings) {
-            fs::copy(&src_bindings, &dst_bindings)
+            copy_import_file(&src_bindings, &dst_bindings)
                 .with_context(|| format!("Copying {}", src_bindings.display()))?;
         }
         current_config.paths.bindings = dst_bindings;
@@ -1406,11 +1378,14 @@ pub fn import_from_tequila(
             current_config.paths.data_dir = teq_data_dir.clone();
         }
         let mut launch = tcfg.launch;
-        launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
+        if launch.subrender_workers != 0 {
+            launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
+        }
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
         }
         current_config.launch = launch;
+        current_config.repair_values();
         imported_sections.push("Game paths & launch options".to_owned());
     }
 
@@ -1421,31 +1396,22 @@ pub fn import_from_tequila(
             && let Some(src_install) = src_install_dir.as_deref()
             && let Some((_, pack_files)) = is_compatible_native_pack(&src_install.join("native"))
         {
-            let dst_native = dst_install_dir.join("native");
-            fs::create_dir_all(&dst_native)?;
-            for src_file in pack_files {
-                if let Some(name) = src_file.file_name() {
-                    let dst_file = dst_native.join(name);
-                    fs::copy(&src_file, &dst_file)
-                        .with_context(|| format!("Copying {} to {}", src_file.display(), dst_file.display()))?;
-                    shader_copied += 1;
-                }
-            }
+            shader_copied += copy_shader_files(&pack_files, &dst_install_dir.join("native"))?.0;
         }
         if !same_cache_dir && src_cache_dir.is_dir() {
             if let Some((_, pc_dir)) = is_compatible_native_pipelines(&src_cache_dir, Some(&dst_install_dir)) {
-                let dst_pc = dst_cache_dir.join("pipelines").join("pc");
-                fs::create_dir_all(&dst_pc)?;
-                for name in ["pipelines.bin", "pipelines.list"] {
-                    let src_file = pc_dir.join(name);
-                    let dst_file = dst_pc.join(name);
-                    fs::copy(&src_file, &dst_file)
-                        .with_context(|| format!("Copying {} to {}", src_file.display(), dst_file.display()))?;
+                shader_copied += copy_shader_files(&pipeline_pair(&pc_dir), &crate::native::pipelines(&dst_cache_dir))?.0;
+            }
+            // Content-addressed Classic entries can be merged without replacing
+            // anything already cached here. Never copy temp files or markers.
+            let shaders = dst_cache_dir.join("shaders");
+            for entry in compatible_classic_shaders(&src_cache_dir, true).0 {
+                let src = src_cache_dir.join("shaders").join(&entry);
+                let dst = shaders.join(&entry);
+                if !dst.try_exists()? {
+                    staged_file(&src, &dst)?.persist_noclobber(&dst)?;
                     shader_copied += 1;
                 }
-            }
-            if let Some((_, _, sh_dir)) = compatible_classic_shaders(&src_cache_dir) {
-                shader_copied += copy_tree_clean(&sh_dir, &dst_cache_dir.join("shaders"))?;
             }
         }
         if shader_copied > 0 {
@@ -1458,7 +1424,9 @@ pub fn import_from_tequila(
         bail!("None of the selected items were found in {}", source_dir.display());
     }
 
-    current_config.save(tequila_base)?;
+    if !same_data_dir && (options.bindings || options.launcher_options) {
+        current_config.save(tequila_base)?;
+    }
 
     Ok(TequilaImportReport {
         files_copied,
@@ -1466,6 +1434,44 @@ pub fn import_from_tequila(
         imported_sections,
         config: current_config,
     })
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoShaderImportReport {
+    pub imported: bool,
+    pub files_copied: u64,
+    pub bytes_copied: u64,
+    pub source: Option<PathBuf>,
+    pub summary: String,
+}
+
+impl AutoShaderImportReport {
+    pub fn skipped() -> Self {
+        Self {
+            imported: false,
+            files_copied: 0,
+            bytes_copied: 0,
+            source: None,
+            summary: String::new(),
+        }
+    }
+}
+
+/// Logs an auto-shader migration line to stderr and best-effort to `<base>/logs/launcher.log`.
+pub fn log_auto_shader(base: &Path, message: &str) {
+    use std::io::Write;
+    let line = format!("[launcher] auto-import-shaders: {message}");
+    eprintln!("{line}");
+    let logs_dir = base.join("logs");
+    if fs::create_dir_all(&logs_dir).is_ok()
+        && let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs_dir.join("launcher.log"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 fn is_shader_candidate_dir(dir: &Path) -> bool {
@@ -1613,6 +1619,13 @@ fn discover_shader_candidates(
     candidates
 }
 
+/// The game's programs in `native_dir` can stay: whole ones, and those with no note of what they were made from, which only the native version can judge.
+fn keeps_native_pack(native_dir: &Path) -> bool {
+    is_compatible_native_pack(native_dir).is_some()
+        || !native_dir.join("render.pack.from").exists()
+            && read_exact_head::<8>(&native_dir.join("render.pack")).as_ref() == Some(NATIVE_PACK_TAG)
+}
+
 fn auto_import_compatible_shaders_with_roots(
     tequila_base: &Path,
     tequila_install_dir: Option<&Path>,
@@ -1623,12 +1636,8 @@ fn auto_import_compatible_shaders_with_roots(
     let dst_install = tequila_install_dir
         .map(Path::to_owned)
         .or_else(|| {
-            config
-                .paths
-                .larp_exe
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-                .map(Path::to_owned)
+            let dir = config.paths.larp_exe.parent()?;
+            (!dir.as_os_str().is_empty() && dir.is_dir()).then(|| dir.to_owned())
         })
         .unwrap_or_else(|| tequila_base.to_owned());
     let dst_cache = if config.paths.cache_dir.as_os_str().is_empty() {
@@ -1636,218 +1645,57 @@ fn auto_import_compatible_shaders_with_roots(
     } else {
         config.paths.cache_dir.clone()
     };
-
     let dst_native = dst_install.join("native");
-    let need_pack = is_compatible_native_pack_checked(&dst_native).is_err();
-    let need_pipelines = is_compatible_native_pipelines_checked(&dst_cache, Some(&dst_install)).is_err();
+    let dst_pc = crate::native::pipelines(&dst_cache);
+    let mut need_pack = !keeps_native_pack(&dst_native);
+    let mut need_pipelines = is_compatible_native_pipelines(&dst_cache, Some(&dst_install)).is_none();
+    let mut report = AutoShaderImportReport::skipped();
     if !need_pack && !need_pipelines {
-        log_auto_shader(
-            tequila_base,
-            &format!(
-                "skipped: destination already up to date (pack & pipelines valid in {})",
-                dst_install.display()
-            ),
-        );
-        return AutoShaderImportReport::skipped();
+        log_auto_shader(tequila_base, &format!("skipped: {} has its shaders", dst_install.display()));
+        return report;
     }
 
-    let dst_inst_c = canonical_or_owned(&dst_install);
-    let dst_cache_c = canonical_or_owned(&dst_cache);
-    let candidates = discover_shader_candidates(&dst_install, profile_roots, user_roots);
-    log_auto_shader(
-        tequila_base,
-        &format!(
-            "scanned {} candidate folder(s) (need_pack={need_pack}, need_pipelines={need_pipelines}, dst_install={}, dst_cache={})",
-            candidates.len(),
-            dst_install.display(),
-            dst_cache.display()
-        ),
-    );
-
-    let mut files_copied = 0u64;
-    let mut bytes_copied = 0u64;
-    let mut source: Option<PathBuf> = None;
     let mut parts = Vec::new();
-    let mut have_pack = !need_pack;
-    let mut have_pipelines = !need_pipelines;
-
-    for (root, inst_opt, src_cache) in candidates {
-        if have_pack && have_pipelines {
+    let mut take = |what: &str, root: &Path, files: &[PathBuf], to: &Path| match copy_shader_files(files, to) {
+        Ok((count, bytes)) => {
+            log_auto_shader(tequila_base, &format!("copied {what} from {} to {} ({count} files, {})", root.display(), to.display(), format_bytes_short(bytes)));
+            report.imported = true;
+            report.files_copied += count;
+            report.bytes_copied = report.bytes_copied.saturating_add(bytes);
+            report.source.get_or_insert_with(|| root.to_owned());
+            parts.push(format!("{what} ({})", format_bytes_short(bytes)));
+            true
+        }
+        Err(why) => {
+            log_auto_shader(tequila_base, &format!("{what} of {} not copied: {why:#}", root.display()));
+            false
+        }
+    };
+    for (root, install, src_cache) in discover_shader_candidates(&dst_install, profile_roots, user_roots) {
+        let src_install = install.unwrap_or_else(|| root.clone());
+        if need_pack
+            && canonical_or_owned(&src_install) != canonical_or_owned(&dst_install)
+            && let Some((_, files)) = is_compatible_native_pack(&src_install.join("native"))
+        {
+            need_pack = !take("Native pack", &root, &files, &dst_native);
+        }
+        if need_pipelines
+            && canonical_or_owned(&src_cache) != canonical_or_owned(&dst_cache)
+            && let Some((_, dir)) = is_compatible_native_pipelines(&src_cache, Some(&dst_install))
+        {
+            let mut files = pipeline_pair(&dir).to_vec();
+            let created = dir.join("created.bin");
+            if fs::metadata(&created).is_ok_and(|about| about.is_file() && about.len() > 0) {
+                files.push(created);
+            }
+            need_pipelines = !take("Native pipelines", &root, &files, &dst_pc);
+        }
+        if !need_pack && !need_pipelines {
             break;
         }
-        if !have_pack {
-            let src_inst = inst_opt.as_ref().or_else(|| {
-                root.join("native").join("render.pack").is_file().then_some(&root)
-            });
-            match src_inst {
-                None => {
-                    log_auto_shader(
-                        tequila_base,
-                        &format!("candidate {} pack skipped: no install directory", root.display()),
-                    );
-                }
-                Some(src_inst) if canonical_or_owned(src_inst) == dst_inst_c => {
-                    log_auto_shader(
-                        tequila_base,
-                        &format!("candidate {} pack skipped: same path as destination", root.display()),
-                    );
-                }
-                Some(src_inst) => match is_compatible_native_pack_checked(&src_inst.join("native")) {
-                    Ok((pack_bytes, pack_files, card_kind)) => {
-                        let mut copied_here = 0u64;
-                        let mut bytes_here = 0u64;
-                        let mut ok = true;
-                        for src_file in pack_files {
-                            if let Some(name) = src_file.file_name() {
-                                let dst_file = dst_native.join(name);
-                                match atomic_copy_file(&src_file, &dst_file) {
-                                    Ok(b) => {
-                                        copied_here += 1;
-                                        bytes_here = bytes_here.saturating_add(b);
-                                    }
-                                    Err(err) => {
-                                        log_auto_shader(
-                                            tequila_base,
-                                            &format!(
-                                                "candidate {} pack copy failed ({} -> {}): {err:#}",
-                                                root.display(),
-                                                src_file.display(),
-                                                dst_file.display()
-                                            ),
-                                        );
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if ok {
-                            have_pack = true;
-                            files_copied += copied_here;
-                            bytes_copied = bytes_copied.saturating_add(pack_bytes.max(bytes_here));
-                            source.get_or_insert_with(|| root.clone());
-                            let kind_note = card_kind
-                                .as_deref()
-                                .map_or_else(|| "no .from note".to_owned(), |k| format!("card={k}"));
-                            log_auto_shader(
-                                tequila_base,
-                                &format!(
-                                    "copied native pack from {} to {} ({copied_here} files, {}, {kind_note})",
-                                    src_inst.join("native").display(),
-                                    dst_native.display(),
-                                    format_bytes_short(pack_bytes)
-                                ),
-                            );
-                            parts.push(format!("Native pack ({})", format_bytes_short(pack_bytes)));
-                        }
-                    }
-                    Err(reason) => {
-                        log_auto_shader(
-                            tequila_base,
-                            &format!("candidate {} pack skipped: {reason}", root.display()),
-                        );
-                    }
-                },
-            }
-        }
-        if !have_pipelines {
-            if canonical_or_owned(&src_cache) == dst_cache_c {
-                log_auto_shader(
-                    tequila_base,
-                    &format!("candidate {} pipelines skipped: same path as destination", root.display()),
-                );
-            } else {
-                match is_compatible_native_pipelines_checked(&src_cache, Some(&dst_install)) {
-                    Ok((pso_bytes, pc_dir)) => {
-                        let dst_pc = dst_cache.join("pipelines").join("pc");
-                        let bin_res = atomic_copy_file(
-                            &pc_dir.join("pipelines.bin"),
-                            &dst_pc.join("pipelines.bin"),
-                        );
-                        let list_res = atomic_copy_file(
-                            &pc_dir.join("pipelines.list"),
-                            &dst_pc.join("pipelines.list"),
-                        );
-                        match (bin_res, list_res) {
-                            (Ok(_), Ok(_)) => {
-                                let mut pso_files = 2u64;
-                                let mut total_pso_bytes = pso_bytes;
-                                let created_src = pc_dir.join("created.bin");
-                                if let Ok(meta) = fs::metadata(&created_src)
-                                    && meta.is_file()
-                                    && meta.len() > 0
-                                {
-                                    match atomic_copy_file(&created_src, &dst_pc.join("created.bin")) {
-                                        Ok(b) => {
-                                            pso_files += 1;
-                                            total_pso_bytes = total_pso_bytes.saturating_add(b);
-                                        }
-                                        Err(err) => {
-                                            log_auto_shader(
-                                                tequila_base,
-                                                &format!(
-                                                    "optional created.bin copy failed from {}: {err:#}",
-                                                    created_src.display()
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                                have_pipelines = true;
-                                files_copied += pso_files;
-                                bytes_copied = bytes_copied.saturating_add(total_pso_bytes);
-                                source.get_or_insert_with(|| root.clone());
-                                log_auto_shader(
-                                    tequila_base,
-                                    &format!(
-                                        "copied native pipelines from {} to {} ({pso_files} files, {})",
-                                        pc_dir.display(),
-                                        dst_pc.display(),
-                                        format_bytes_short(total_pso_bytes)
-                                    ),
-                                );
-                                parts.push(format!(
-                                    "Native pipelines ({})",
-                                    format_bytes_short(total_pso_bytes)
-                                ));
-                            }
-                            (b, l) => {
-                                let err_msg = format!(
-                                    "bin={:?}, list={:?}",
-                                    b.err().map(|e| e.to_string()),
-                                    l.err().map(|e| e.to_string())
-                                );
-                                log_auto_shader(
-                                    tequila_base,
-                                    &format!(
-                                        "candidate {} pipelines copy failed: {err_msg}",
-                                        root.display()
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        log_auto_shader(
-                            tequila_base,
-                            &format!("candidate {} pipelines skipped: {reason}", root.display()),
-                        );
-                    }
-                }
-            }
-        }
     }
-
-    if files_copied == 0 {
-        return AutoShaderImportReport::skipped();
-    }
-    AutoShaderImportReport {
-        imported: true,
-        files_copied,
-        bytes_copied,
-        source,
-        summary: parts.join(" · "),
-    }
+    report.summary = parts.join(" · ");
+    report
 }
 
 /// Automatically imports compatible compiled Native shaders (`render.pack`, `render.pipelines`,
@@ -2211,6 +2059,12 @@ mod tests {
         fs::write(new_teq.join("SDL3.dll"), b"NEW-SDL3").unwrap();
         fs::create_dir_all(new_teq.join("native")).unwrap();
         fs::write(new_teq.join("native").join("tequila_native.dll"), b"NEW-NATIVE-DLL").unwrap();
+        fs::create_dir_all(new_teq.join("native/mods")).unwrap();
+        fs::write(new_teq.join("native/mods/extra.dll"), b"PREVIOUS MOD").unwrap();
+        fs::write(new_teq.join("xinput1_4.dll"), b"PREVIOUS PROXY").unwrap();
+        fs::write(new_teq.join("bindings.ini"), b"LOCAL BINDINGS").unwrap();
+        let active_bindings = tmp.path().join("custom-bindings.ini");
+        fs::write(&active_bindings, b"CUSTOM BINDINGS").unwrap();
         fs::create_dir_all(&new_data).unwrap();
         let new_cfg = Config {
             paths: Paths {
@@ -2218,7 +2072,7 @@ mod tests {
                 larp_exe: new_teq.join("tequila.exe"),
                 data_dir: new_data.clone(),
                 cache_dir: new_teq.join("cache"),
-                bindings: PathBuf::new(),
+                bindings: active_bindings.clone(),
                 shader_replace: new_teq.join("shader-replace"),
             },
             theme: Theme::default(),
@@ -2255,6 +2109,12 @@ mod tests {
         assert_eq!(report.files_copied, 10); // 1 save + 6 mod files + 2 settings + 1 bindings
         assert!(report.backup_path.is_dir());
         assert!(report.backup_path.join("mods").join("existing.dll").is_file());
+        assert_eq!(fs::read(report.backup_path.join("native/mods/extra.dll")).unwrap(), b"PREVIOUS MOD");
+        assert_eq!(fs::read(report.backup_path.join("xinput1_4.dll")).unwrap(), b"PREVIOUS PROXY");
+        assert_eq!(fs::read(report.backup_path.join("bindings.ini")).unwrap(), b"LOCAL BINDINGS");
+        assert_eq!(fs::read(report.backup_path.join("active-bindings.ini")).unwrap(), b"CUSTOM BINDINGS");
+        assert_eq!(fs::read(active_bindings).unwrap(), b"CUSTOM BINDINGS");
+        assert_eq!(fs::read(new_teq.join("bindings.ini")).unwrap(), fs::read(old_teq.join("bindings.ini")).unwrap());
         // Core runtimes untouched!
         assert_eq!(fs::read(new_teq.join("tequila.exe")).unwrap(), b"NEW-CORE-EXE");
         assert_eq!(fs::read(new_teq.join("SDL3.dll")).unwrap(), b"NEW-SDL3");
@@ -2290,9 +2150,18 @@ mod tests {
         fs::write(old_inst.join("mods").join("hud.asi"), b"HUD").unwrap();
         fs::create_dir_all(&new_inst).unwrap();
         fs::write(new_inst.join("tequila.exe"), b"NEW").unwrap();
+        // Name the shared profile: without it the lookup falls back to this machine's own
+        // %APPDATA% profile and opens every file of its shader cache.
+        let shared_cache = shared_profile.join("cache");
+        fs::create_dir_all(&shared_cache).unwrap();
+        let mut old_cfg = Config::default();
+        old_cfg.paths.data_dir = shared_data.clone();
+        old_cfg.paths.cache_dir = shared_cache;
+        old_cfg.save(&old_inst).unwrap();
 
         let preview = inspect_tequila_install(&shared_profile, &shared_data, Some(&new_inst), None, Some(&old_inst));
         assert!(preview.found);
+        assert!(preview.same_data_dir);
         assert!(!preview.same_install_dir);
         assert_eq!(preview.mod_files, 1);
 
@@ -2316,6 +2185,142 @@ mod tests {
         .unwrap();
         assert_eq!(report.files_copied, 1);
         assert_eq!(fs::read(new_inst.join("mods").join("hud.asi")).unwrap(), b"HUD");
+    }
+
+    #[test]
+    fn tequila_import_preserves_auto_workers_and_merges_only_classic_cache_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("new");
+        let bucket = old.join("cache/shaders/aa");
+        fs::create_dir_all(&bucket).unwrap();
+        fs::create_dir_all(new.join("cache/shaders/aa")).unwrap();
+        let mut source = Config::default();
+        source.paths.cache_dir = old.join("cache");
+        source.save(&old).unwrap();
+        let key = "b".repeat(62);
+        let mut bytes = b"VSH5".to_vec();
+        bytes.extend([1u8; 100]);
+        fs::write(bucket.join(&key), &bytes).unwrap();
+        fs::write(bucket.join("a".repeat(62)), [0; 100]).unwrap();
+        fs::write(bucket.join("ready-foo.bin"), &bytes).unwrap();
+        fs::write(bucket.join("c".repeat(62)), &bytes).unwrap();
+        let target = new.join("cache/shaders/aa");
+        fs::write(target.join("c".repeat(62)), b"keep").unwrap();
+        let options = TequilaImportOptions { launcher_options: true, shaders: true, ..Default::default() };
+        let report = import_from_tequila(&new, Some(&new), Config::default(), &old, &options).unwrap();
+        assert_eq!(report.files_copied, 1);
+        assert_eq!(report.config.launch.subrender_workers, 0);
+        assert_eq!(fs::read(target.join(&key)).unwrap(), bytes);
+        assert_eq!(fs::read(target.join("c".repeat(62))).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(target).unwrap().count(), 2);
+        assert!(import_from_tequila(&new, Some(&new), report.config, &new, &options).is_err());
+    }
+
+    #[test]
+    fn native_import_rejects_incomplete_pairs_and_incompatible_runtime_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pc = crate::native::pipelines(tmp.path());
+        fs::create_dir_all(&pc).unwrap();
+        let [bin, list] = pipeline_pair(&pc);
+        let mut data = [0; NATIVE_PIPELINE_HEAD_LEN + 1];
+        data[..8].copy_from_slice(NATIVE_PIPELINE_CACHE_TAG);
+        fs::write(&bin, data).unwrap();
+        let compatible = || is_compatible_native_pipelines(tmp.path(), Some(tmp.path())).is_some();
+        assert!(!compatible());
+        fs::write(&list, &data[..NATIVE_PIPELINE_HEAD_LEN]).unwrap();
+        assert!(!compatible());
+        data[24] ^= 1;
+        fs::write(&list, data).unwrap();
+        assert!(!compatible());
+        fs::write(&bin, data).unwrap();
+        assert!(compatible());
+        let mut dll = [0; 0x100];
+        dll[..2].copy_from_slice(b"MZ");
+        dll[0x3c] = 0x40;
+        dll[0x40..0x44].copy_from_slice(b"PE\0\0");
+        dll[0x48] = 1;
+        dll[0x90] = 2;
+        fs::create_dir_all(tmp.path().join("native/D3D12")).unwrap();
+        fs::write(tmp.path().join("native/D3D12/D3D12Core.dll"), dll).unwrap();
+        assert!(!compatible());
+        data[32] = 1;
+        data[36] = 2;
+        fs::write(bin, data).unwrap();
+        fs::write(list, data).unwrap();
+        assert!(compatible());
+    }
+
+    #[test]
+    fn shader_copy_stages_the_pair_before_replacing_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = pipeline_pair(tmp.path());
+        let dst = tmp.path().join("pc");
+        let [bin, list] = pipeline_pair(&dst);
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(&bin, b"old").unwrap();
+        fs::write(&files[0], b"bin").unwrap();
+        assert!(copy_shader_files(&files, &dst).is_err());
+        assert_eq!(fs::read(&bin).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1); // no partial file left
+        fs::write(&files[1], b"list").unwrap();
+        assert_eq!(copy_shader_files(&files, &dst).unwrap(), (2, 7));
+        assert_eq!(fs::read(&bin).unwrap(), b"bin");
+        assert_eq!(fs::read(&list).unwrap(), b"list");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn imports_and_backups_refuse_linked_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("mods")).unwrap();
+        fs::write(outside.join("mods/a.txt"), b"private").unwrap();
+        let junction = |link: &Path, target: &Path| {
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        let refused = |result: Result<u64>| {
+            assert!(format!("{:#}", result.unwrap_err()).contains("linked entry"));
+        };
+
+        let to = tmp.path().join("to");
+        let linked = tmp.path().join("linked");
+        junction(&linked, &outside);
+        refused(copy_tree_clean(&linked, &to));
+        assert!(!to.exists());
+
+        for (n, name) in ["mods", "native"].into_iter().enumerate() {
+            let install = tmp.path().join(format!("install{n}"));
+            junction(&install.join(name), &outside);
+            refused(copy_tequila_mods(&install, &to));
+        }
+
+        // `title_dirs` skips links itself, except for its default title.
+        let base = tmp.path().join("base");
+        let mut cfg = Config::initial(&base);
+        cfg.paths.data_dir = base.join("data");
+        junction(&cfg.paths.data_dir.join(DEFAULT_TITLE), &outside);
+        refused(backup_tequila_profile(&base, &cfg).map(|_| 0));
+        assert_eq!(fs::read(outside.join("mods/a.txt")).unwrap(), b"private");
+    }
+
+    #[test]
+    fn vodka_backup_keeps_the_private_and_the_active_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("game/bindings.ini");
+        fs::create_dir_all(active.parent().unwrap()).unwrap();
+        fs::write(&active, b"A = Space\n").unwrap();
+        let base = tmp.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("bindings.ini"), b"A = Enter\n").unwrap();
+        let mut cfg = Config::initial(&base);
+        cfg.paths.bindings = active;
+        let backup = backup_tequila_profile(&base, &cfg).unwrap();
+        assert_eq!(fs::read(backup.join("bindings.ini")).unwrap(), b"A = Enter\n");
+        assert_eq!(fs::read(backup.join("active-bindings.ini")).unwrap(), b"A = Space\n");
     }
 
     #[test]
@@ -2350,6 +2355,7 @@ mod tests {
         fs::write(old_pc.join("pipelines.bin"), &bin).unwrap();
         fs::write(old_pc.join("pipelines.list"), &list).unwrap();
         fs::write(old_pc.join("ready-deadbeef.bin"), b"SKIP_ME").unwrap();
+        fs::write(old_pc.join("finished-deadbeef.bin"), b"SKIP_ME").unwrap();
 
         // Wrong build hash is rejected.
         let bad_dir = tmp.path().join("bad-native");
@@ -2372,7 +2378,7 @@ mod tests {
         cfg.paths.larp_exe = new_inst.join("tequila.exe");
         cfg.paths.data_dir = new_data;
         cfg.paths.cache_dir = new_cache.clone();
-        let report = auto_import_compatible_shaders(&new_inst, Some(&new_inst), &cfg);
+        let report = auto_import_compatible_shaders_with_roots(&new_inst, Some(&new_inst), &cfg, &[], &[]);
         assert!(report.imported);
         assert_eq!(report.files_copied, 6);
         assert!(new_inst.join("native").join("render.pack").is_file());
@@ -2400,6 +2406,11 @@ mod tests {
         fs::create_dir_all(&old_pc).unwrap();
         let pack_bytes = b"HUSTLER2_DEPTH2_PACK".to_vec();
         fs::write(old_native.join("render.pack"), &pack_bytes).unwrap();
+        fs::write(
+            old_native.join("render.pack.from"),
+            format!("{} nvidia-32 1 {} abcdef\n", crate::native::BUILD, pack_bytes.len()),
+        )
+        .unwrap();
         let mut head = [0u8; NATIVE_PIPELINE_HEAD_LEN];
         head[..8].copy_from_slice(NATIVE_PIPELINE_CACHE_TAG);
         let mut bin = head.to_vec();
@@ -2424,7 +2435,7 @@ mod tests {
             &[],
         );
         assert!(report.imported);
-        assert_eq!(report.files_copied, 4); // render.pack (no .from), pipelines.bin, pipelines.list, created.bin
+        assert_eq!(report.files_copied, 5); // render.pack, .from, pipelines.bin, pipelines.list, created.bin
         assert_eq!(
             fs::read(new_inst.join("native").join("render.pack")).unwrap(),
             pack_bytes
@@ -2433,8 +2444,6 @@ mod tests {
             fs::read(new_inst.join("cache").join("pipelines").join("pc").join("created.bin")).unwrap(),
             b"CREATED_STATE"
         );
-        assert!(!new_inst.join("native").join("render.pack.part").exists());
-        assert!(!new_inst.join("cache").join("pipelines").join("pc").join("created.bin.part").exists());
 
         // Skip-when-up-to-date check
         let again = auto_import_compatible_shaders_with_roots(
@@ -2447,74 +2456,26 @@ mod tests {
         assert!(!again.imported);
     }
 
+    /// A pack without a note is not taken from elsewhere, and one that is there already stays.
     #[test]
-    fn atomic_copy_succeeds_and_cleans_part_on_failure() {
+    fn auto_import_leaves_a_pack_without_a_note_alone() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src.bin");
-        let dst = tmp.path().join("out").join("dst.bin");
-        fs::write(&src, b"ATOMIC_CONTENT").unwrap();
-        let copied = atomic_copy_file(&src, &dst).unwrap();
-        assert_eq!(copied, 14);
-        assert_eq!(fs::read(&dst).unwrap(), b"ATOMIC_CONTENT");
-        assert!(!tmp.path().join("out").join("dst.bin.part").exists());
-
-        // Failure case: missing source leaves no .part file
-        let missing_src = tmp.path().join("does-not-exist.bin");
-        let fail_dst = tmp.path().join("out").join("fail.bin");
-        assert!(atomic_copy_file(&missing_src, &fail_dst).is_err());
-        assert!(!fail_dst.exists());
-        assert!(!tmp.path().join("out").join("fail.bin.part").exists());
-    }
-
-    #[test]
-    fn shader_compatibility_checks_handle_missing_and_invalid_metadata() {
-        let tmp = tempfile::tempdir().unwrap();
-
-        // 1. Valid HUSTLER2 pack without .from is accepted.
-        let no_from = tmp.path().join("no-from");
-        fs::create_dir_all(&no_from).unwrap();
-        fs::write(no_from.join("render.pack"), b"HUSTLER2_HAND_PLACED").unwrap();
-        let (bytes, files, card_kind) = is_compatible_native_pack_checked(&no_from).unwrap();
-        assert_eq!(bytes, 20);
-        assert_eq!(files.len(), 1);
-        assert!(card_kind.is_none());
-
-        // 2. Pack with bad .from (wrong step version / wrong length / wrong build) is rejected.
-        let bad_step = tmp.path().join("bad-step");
-        fs::create_dir_all(&bad_step).unwrap();
-        fs::write(bad_step.join("render.pack"), b"HUSTLER2_DATA").unwrap();
-        fs::write(
-            bad_step.join("render.pack.from"),
-            format!("{} nvidia-32 9 13\n", crate::native::BUILD),
-        )
-        .unwrap();
-        assert!(is_compatible_native_pack_checked(&bad_step).is_err());
-
-        let bad_len = tmp.path().join("bad-len");
-        fs::create_dir_all(&bad_len).unwrap();
-        fs::write(bad_len.join("render.pack"), b"HUSTLER2_DATA").unwrap();
-        fs::write(
-            bad_len.join("render.pack.from"),
-            format!("{} amd-64 1 999\n", crate::native::BUILD),
-        )
-        .unwrap();
-        assert!(is_compatible_native_pack_checked(&bad_len).is_err());
-
-        // 3. Pipelines header mismatch is rejected.
-        let cache = tmp.path().join("bad-cache");
-        let pc = cache.join("pipelines").join("pc");
-        fs::create_dir_all(&pc).unwrap();
-        let mut h1 = [0u8; NATIVE_PIPELINE_HEAD_LEN];
-        h1[..8].copy_from_slice(NATIVE_PIPELINE_CACHE_TAG);
-        let mut h2 = h1;
-        h2[12] = 1;
-        let mut bin = h1.to_vec();
-        bin.extend_from_slice(b"B");
-        let mut list = h2.to_vec();
-        list.extend_from_slice(b"L");
-        fs::write(pc.join("pipelines.bin"), &bin).unwrap();
-        fs::write(pc.join("pipelines.list"), &list).unwrap();
-        let err = is_compatible_native_pipelines_checked(&cache, None).unwrap_err();
-        assert!(err.contains("headers do not match"));
+        let (old, new) = (tmp.path().join("tequila-old"), tmp.path().join("tequila-new"));
+        let pack = b"HUSTLER2_THEIRS".to_vec();
+        for (dir, bytes) in [(&old, &pack[..]), (&new, b"HUSTLER2_MINE")] {
+            fs::create_dir_all(dir.join("native")).unwrap();
+            fs::write(dir.join("native").join("render.pack"), bytes).unwrap();
+        }
+        let mut cfg = Config::initial(&new);
+        cfg.paths.cache_dir = new.join("cache");
+        let import = || auto_import_compatible_shaders_with_roots(&new, Some(&new), &cfg, &[], &[]);
+        let kept = new.join("native").join("render.pack");
+        assert!(!import().imported);
+        fs::write(old.join("native").join("render.pack.from"), format!("{} nvidia-32 1 {}\n", crate::native::BUILD, pack.len())).unwrap();
+        assert!(!import().imported);
+        assert_eq!(fs::read(&kept).unwrap(), b"HUSTLER2_MINE");
+        fs::remove_file(&kept).unwrap();
+        assert!(import().imported);
+        assert_eq!(fs::read(&kept).unwrap(), pack);
     }
 }

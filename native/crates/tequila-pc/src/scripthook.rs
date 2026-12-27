@@ -87,6 +87,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             HOOKED.store(true, Ordering::Release);
             tracing::info!("script update: hooked");
         }
+        Err(e) if !crate::mods::compat_enabled() => tracing::warn!(error = %e, "script update: not hooked"),
         Err(first_err) => match unsafe { callhook::hook_existing_jmp(base + UPDATE_ALL, updating) } {
             Ok(()) => {
                 HOOKED.store(true, Ordering::Release);

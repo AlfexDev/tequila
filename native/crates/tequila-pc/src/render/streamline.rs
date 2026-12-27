@@ -21,6 +21,7 @@
 //! * `LARP_SL_BUFFERS`: how many those are, 2 (without it) to 8.
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
+//! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -335,6 +336,157 @@ unsafe fn function_at<F: Copy>(at: *mut c_void) -> F {
 
 // ---- Whether it is there --------------------------------------------------------------------------------------------------------------------
 
+// Darner 772a180 (GPL-3.0-or-later). The two early-start checks survive a failure inside the driver.
+const ENOUGH: u32 = 60;
+
+/// So many starts one after the other that did not come to [`ENOUGH`] presents, and the next one does without.
+const EARLY: u32 = 2;
+/// The same for its first generated pictures. (Not after one: a game that is ended there by hand, or falls for another reason, is no failure of it.)
+const EARLY_PICTURES: u32 = 2;
+
+/// Counted on disk before a step and struck out after it went well, so that a step the process does not survive is known the next time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Tries {
+    /// From loading it to its first [`ENOUGH`] presents.
+    starts: u32,
+    /// From its first generated picture on, as many again.
+    pictures: u32,
+}
+
+impl Tries {
+    fn read(text: &str) -> Tries {
+        let mut numbers = text.split_whitespace().map(|n| n.parse().unwrap_or(0));
+        Tries { starts: numbers.next().unwrap_or(0), pictures: numbers.next().unwrap_or(0) }
+    }
+
+    fn too_many(self) -> bool {
+        self.starts >= EARLY || self.pictures >= EARLY_PICTURES
+    }
+}
+
+static TRIES: Mutex<Option<(PathBuf, Tries)>> = Mutex::new(None);
+
+/// Where they are counted. (Without a place they are not.)
+pub(crate) fn remembers_in(folder: &Path) {
+    let file = folder.join("streamline-tries.txt");
+    let tries = std::fs::read_to_string(&file).map(|text| Tries::read(&text)).unwrap_or_default();
+    *TRIES.lock().unwrap_or_else(PoisonError::into_inner) = Some((file, tries));
+}
+
+/// The player ends the game: however soon that is, nothing went wrong.
+pub(crate) fn ended_in_good_order() {
+    ended(set_up().is_some());
+}
+
+/// `there`: Streamline was in this start. A start without it says nothing of its pictures, and that they ended one before stays known.
+fn ended(there: bool) {
+    tries(|t| *t = if there { Tries::default() } else { Tries { starts: 0, ..*t } });
+}
+
+/// The player picks it anew in the menu: it gets another try.
+pub(crate) fn picked() {
+    tries(|t| *t = Tries::default());
+}
+
+fn tries(change: impl FnOnce(&mut Tries)) {
+    if let Some((file, tries)) = TRIES.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        let before = *tries;
+        change(tries);
+        if before != *tries
+            && let Err(e) = std::fs::write(&*file, format!("{} {}\n", tries.starts, tries.pictures))
+        {
+            tracing::warn!("Streamline: {}: {e}", file.display());
+        }
+    }
+}
+
+/// The world's first seconds are for what a load leaves to do: programs, textures, the upscaler's own start, with frames of up to a second between.
+/// Streamline makes its things at its first picture, on a thread of its own, and a driver that breaks off there takes the game along; nobody misses
+/// generated pictures then. So the first one comes when the world has stood for [`CALM`]. Once in a start: after that it is there.
+#[derive(Default)]
+struct Calm {
+    /// The world's first frame, the last one, and the one since which there was no long one.
+    first: Option<Instant>,
+    last: Option<Instant>,
+    since: Option<Instant>,
+    over: bool,
+}
+
+const CALM: Duration = Duration::from_secs(3);
+/// A frame that breaks the calm (or a menu, a film or another window between two of the world's).
+const LONG: Duration = Duration::from_millis(250);
+/// It begins then, calm or not: some PCs always have long frames.
+const AT_LAST: Duration = Duration::from_secs(15);
+
+impl Calm {
+    /// For each frame of the world that could have pictures: whether they may begin.
+    fn stands(&mut self, now: Instant) -> bool {
+        if self.over {
+            return true;
+        }
+        let first = *self.first.get_or_insert(now);
+        if self.last.is_none_or(|last| now.duration_since(last) >= LONG) {
+            self.since = Some(now);
+        }
+        self.last = Some(now);
+        self.over = self.since.is_some_and(|since| now.duration_since(since) >= CALM) || now.duration_since(first) >= AT_LAST;
+        self.over
+    }
+
+    fn waits(&self) -> bool {
+        self.first.is_some() && !self.over
+    }
+}
+
+static SETTLED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn ready_for_tags() -> bool {
+    SETTLED.load(Relaxed)
+}
+
+/// The first complete frames, once per process even if the swap chain is recreated.
+pub(super) fn settled(front: bool) -> bool {
+    static START: Mutex<Calm> = Mutex::new(Calm { first: None, last: None, since: None, over: false });
+    if SETTLED.load(Relaxed) {
+        return true;
+    }
+    if !front {
+        return false;
+    }
+    let mut calm = START.lock().unwrap_or_else(PoisonError::into_inner);
+    let waited = calm.waits();
+    if !calm.stands(Instant::now()) {
+        if !waited {
+            tracing::info!("Streamline: waiting for {} seconds of steady world frames before generating pictures", CALM.as_secs());
+        }
+        return false;
+    }
+    tries(|t| t.pictures = t.pictures.saturating_add(1));
+    SETTLED.store(true, Relaxed);
+    true
+}
+
+/// Only the thread presenting the window counts these. No disk or lock access after the two milestones.
+pub(super) fn presented(generated: bool) {
+    static PRESENTS: AtomicU32 = AtomicU32::new(0);
+    static WITH: AtomicU32 = AtomicU32::new(0);
+    let enough = |count: &AtomicU32| count.load(Relaxed) < ENOUGH && count.fetch_add(1, Relaxed) + 1 == ENOUGH;
+    if enough(&PRESENTS) {
+        tries(|t| t.starts = 0);
+    }
+    if generated && enough(&WITH) {
+        tries(|t| t.pictures = 0);
+    }
+}
+
+fn stays_out(backend: Option<&str>, unfinished: bool) -> Option<&'static str> {
+    match backend.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "ngx" | "tequila" => Some("Tequila's own frame generation was selected"),
+        _ if unfinished => Some("the last start with Streamline ended early. Pick Streamline again in the menu to retry"),
+        _ => None,
+    }
+}
+
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// It was set up and is of no use: everything goes on as if it were not there.
 static LEFT: AtomicBool = AtomicBool::new(false);
@@ -351,13 +503,22 @@ fn api() -> Option<&'static Api> {
 }
 
 /// Whether it is set up: Reflex goes through it, it makes DLSS's pictures, and the window's buffers can be its own.
-pub(super) fn active() -> bool {
+pub(crate) fn active() -> bool {
     api().is_some()
 }
 
 /// Sets it up for the renderer's device: before NGX is, and before the window has buffers.
 pub(super) fn init(device: &ID3D12Device) {
-    let found = API.get_or_init(|| if says("LARP_NATIVE_STREAMLINE") { load(device) } else { Err("LARP_NATIVE_STREAMLINE turns it off".into()) });
+    let found = API.get_or_init(|| {
+        if !says("LARP_NATIVE_STREAMLINE") {
+            return Err("LARP_NATIVE_STREAMLINE turns it off".into());
+        }
+        let unfinished = TRIES.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|(_, t)| t.too_many());
+        if let Some(why) = stays_out(std::env::var("LARP_FG_BACKEND").ok().as_deref(), unfinished) {
+            return Err(why.into());
+        }
+        load(device).inspect_err(|_| tries(|t| t.starts = 0))
+    });
     match found {
         Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only while those are asked for (LARP_SL_ON_DEMAND)"),
         Ok(_) => tracing::info!("Streamline: ready; DLSS's generated pictures, Reflex and the window go through it"),
@@ -368,6 +529,7 @@ pub(super) fn init(device: &ID3D12Device) {
 /// It does not do what it is there for: NGX and the driver are asked from here on.
 pub(super) fn leave(why: &str) {
     if active() && !LEFT.swap(true, Relaxed) {
+        ended(true);
         tracing::warn!("Streamline: left alone until the next start: {why}; DLSS's generated pictures are made through NGX, and Reflex is the driver's own");
     }
 }
@@ -498,188 +660,56 @@ fn support_error(result: i32) -> String {
 
 pub(super) type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
 
-/// Returns the end RVA across all PE sections in `head`, or `None` if headers
-/// are malformed or truncated. Keeps `.pcdata` import tables reachable even if
-/// `OptionalHeader.SizeOfImage` was temporarily shrunk for a mod scanner.
-fn pe_sections_end(head: &[u8]) -> Option<usize> {
-    if head.len() < 0x40 || &head[..2] != b"MZ" {
-        return None;
-    }
-    let pe = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
-    if head.get(pe..pe + 4)? != b"PE\0\0" {
-        return None;
-    }
-    let file = pe.checked_add(4)?;
-    let num_sections = usize::from(u16::from_le_bytes(head.get(file + 2..file + 4)?.try_into().ok()?));
-    let opt_size = usize::from(u16::from_le_bytes(head.get(file + 16..file + 18)?.try_into().ok()?));
-    let table = file.checked_add(20)?.checked_add(opt_size)?;
-    let mut end = 0usize;
-    for i in 0..num_sections {
-        let entry = table.checked_add(i.checked_mul(40)?)?;
-        let sec = head.get(entry..entry + 40)?;
-        let vsize = u32::from_le_bytes(sec[8..12].try_into().ok()?) as usize;
-        let va = u32::from_le_bytes(sec[12..16].try_into().ok()?) as usize;
-        let rsize = u32::from_le_bytes(sec[16..20].try_into().ok()?) as usize;
-        if let Some(sec_end) = va.checked_add(vsize.max(rsize)) {
-            end = end.max(sec_end);
-        }
-    }
-    (end > 0).then_some(end)
+// MFG Unlocker Dynamic hooks the main program's GetProcAddress, not the DLL's.
+// Use the existing reader of the original imports. The replacement import
+// directory in .pcdata can lie above a classic mod's reduced SizeOfImage.
+fn loader_slot(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
+    imports.iter().filter(|module| {
+        let dll = module.dll.to_ascii_lowercase();
+        dll == "kernel32.dll" || dll.starts_with("api-ms-win-core-libraryloader-")
+    }).flat_map(|module| &module.entries).find_map(|entry| {
+        let larp_pe::ImportSymbol::Name { name, .. } = &entry.symbol else { return None };
+        let slot = entry.iat_slot_rva;
+        (name == "GetProcAddress" && slot != 0 && slot.checked_add(size_of::<usize>() as u32)? <= size).then_some(slot)
+    })
 }
 
-/// Walks a mapped PE32+ image's import directory looking for `symbol` imported
-/// from `kernel32.dll` or `api-ms-win-core-libraryloader-*.dll`, returning the
-/// current function pointer stored in its IAT slot.
-///
-/// # Safety
-/// `base` must point to at least `max_size` readable bytes of a mapped PE image.
-unsafe fn find_iat_import(base: usize, max_size: usize, symbol: &str) -> Option<usize> {
-    let read_at = |rva: usize, len: usize| -> Option<&[u8]> {
-        let end = rva.checked_add(len)?;
-        (end <= max_size).then(|| {
-            // SAFETY: caller guarantees `base..base + max_size` is readable.
-            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }
-        })
+fn main_exe_get_proc_address() -> Option<GetProcAddressFn> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualQuery,
     };
-    let u16_at = |rva: usize| read_at(rva, 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |rva: usize| read_at(rva, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let u64_at = |rva: usize| read_at(rva, 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
-    let cstr_at = |rva: usize| -> Option<&str> {
-        let mut len = 0usize;
-        while len < 260 {
-            let byte = read_at(rva.checked_add(len)?, 1)?[0];
-            if byte == 0 {
-                return std::str::from_utf8(read_at(rva, len)?).ok();
-            }
-            len += 1;
-        }
-        None
-    };
-
-    if read_at(0, 2)? != b"MZ" {
-        return None;
-    }
-    let pe = u32_at(0x3c)? as usize;
-    if read_at(pe, 4)? != b"PE\0\0" {
-        return None;
-    }
-    let file = pe.checked_add(4)?;
-    let opt = file.checked_add(20)?;
-    let opt_size = usize::from(u16_at(file + 16)?);
-    if opt_size < 128 || u16_at(opt)? != 0x020B {
-        // Not PE32+ or missing data directories.
-        return None;
-    }
-    let image_size = u32_at(opt + 56)? as usize;
-    let sections_end = read_at(0, max_size.min(0x1000)).and_then(pe_sections_end).unwrap_or(image_size);
-    let limit = max_size.min(image_size.max(sections_end));
-    let num_dirs = u32_at(opt + 108)? as usize;
-    if num_dirs <= 1 {
-        return None;
-    }
-    let import_rva = u32_at(opt + 112 + 8)? as usize;
-    let import_size = u32_at(opt + 112 + 12)? as usize;
-    if import_rva == 0 || import_size < 20 || import_rva.checked_add(import_size)? > limit {
-        return None;
-    }
-    for off in (0..=import_size - 20).step_by(20) {
-        let desc = import_rva + off;
-        let orig_thunk = u32_at(desc)? as usize;
-        let name_rva = u32_at(desc + 12)? as usize;
-        let first_thunk = u32_at(desc + 16)? as usize;
-        if name_rva == 0 {
-            break;
-        }
-        if name_rva >= limit || orig_thunk == 0 || first_thunk == 0 {
-            continue;
-        }
-        let Some(dll) = cstr_at(name_rva) else { continue };
-        let dll_lower = dll.to_ascii_lowercase();
-        let is_loader_dll = dll_lower == "kernel32.dll" || dll_lower.starts_with("api-ms-win-core-libraryloader-");
-        if !is_loader_dll {
-            continue;
-        }
-        for idx in 0usize.. {
-            let ilt_rva = orig_thunk.checked_add(idx.checked_mul(8)?)?;
-            let iat_rva = first_thunk.checked_add(idx.checked_mul(8)?)?;
-            if ilt_rva.checked_add(8)? > limit || iat_rva.checked_add(8)? > limit {
-                break;
-            }
-            let entry = u64_at(ilt_rva)?;
-            if entry == 0 {
-                break;
-            }
-            if entry & (1u64 << 63) != 0 {
-                continue;
-            }
-            let hint_name_rva = (entry & 0x7FFF_FFFF) as usize;
-            let Some(fn_rva) = hint_name_rva.checked_add(2) else { continue };
-            if fn_rva >= limit {
-                continue;
-            }
-            if cstr_at(fn_rva) == Some(symbol) {
-                let target = u64_at(iat_rva)? as usize;
-                return (target != 0).then_some(target);
-            }
-        }
-    }
-    None
-}
-
-/// Resolves `GetProcAddress` through the main executable's IAT so mods like
-/// MFG Unlocker that patch the main exe's `GetProcAddress` slot intercept
-/// `tequila_native.dll`'s Streamline export lookups (`slInit`,
-/// `slGetFeatureFunction`, `slSetTagForFrame`, etc.).
-pub(super) fn main_exe_get_proc_address() -> Option<(GetProcAddressFn, bool)> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    // SAFETY: handle of the process's own main executable; not freed.
+    let info = crate::system::program::own()?.info;
+    let slot = loader_slot(&info.imports, info.size_of_image)?;
+    // SAFETY: the main module stays mapped. Its original import slots are filled in place by Windows.
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     if base == 0 {
         return None;
     }
-    // Read SizeOfImage from the PE header safely.
-    // SAFETY: a mapped main executable starts with at least one readable header page.
-    let head = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
-    if head.len() < 0x40 || &head[..2] != b"MZ" {
+    let target = unsafe { ((base + slot as usize) as *const usize).read_unaligned() };
+    let mut page = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: VirtualQuery only inspects the address. Never call an unbound or non-executable slot.
+    let queried = unsafe { VirtualQuery(target as *const c_void, &mut page, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if queried == 0 || page.State != MEM_COMMIT || page.Protect & PAGE_GUARD != 0
+        || !matches!(page.Protect & 0xff, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+    {
         return None;
     }
-    let pe = u32::from_le_bytes(head[0x3c..0x40].try_into().ok()?) as usize;
-    let opt = pe.checked_add(24)?;
-    let size_of_image = u32::from_le_bytes(head.get(opt + 56..opt + 60)?.try_into().ok()?) as usize;
-    let mapped_size = size_of_image.max(pe_sections_end(head).unwrap_or(size_of_image));
-    if mapped_size < 0x1000 {
-        return None;
-    }
-    // SAFETY: valid mapped main executable with `mapped_size` bytes.
-    let target = unsafe { find_iat_import(base, mapped_size, "GetProcAddress") }?;
-    // Sanity-check that the resolved pointer resides in committed memory.
-    let mut info = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: querying memory state for `target`.
-    let queried = unsafe { VirtualQuery(target as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    if queried == 0 || info.State != MEM_COMMIT {
-        return None;
-    }
-    let direct = GetProcAddress as *const () as usize;
-    // SAFETY: the IAT slot for `kernel32!GetProcAddress` holds a function with the same signature.
-    let func: GetProcAddressFn = unsafe { std::mem::transmute(target) };
-    Some((func, target != direct))
+    // SAFETY: this loader export and any replacement installed by the mod use the GetProcAddress ABI.
+    Some(unsafe { std::mem::transmute::<usize, GetProcAddressFn>(target) })
 }
 
-/// Returns the main executable's `GetProcAddress` IAT slot when available (so
-/// mods like MFG Unlocker that hook it intercept Streamline, NGX, and NVAPI
-/// export lookups from `tequila_native.dll`), falling back to direct
-/// `GetProcAddress`.
-pub(super) fn proc_address_fn() -> (GetProcAddressFn, Option<bool>) {
+/// How the driver's own libraries (NGX, NVAPI) are looked through: past the unlocker's hook if a player has one, which is in the main program's import
+/// slot, and directly otherwise. Without it an unlocker does not see the models that are asked for. (From Ememas07/tequila #74, GPL-3.0-or-later.)
+pub(super) fn lookup() -> GetProcAddressFn {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-    match main_exe_get_proc_address() {
-        Some((func, hooked)) => (func, Some(hooked)),
-        None => (GetProcAddress as GetProcAddressFn, None),
-    }
+    let hooked = (super::unlock::loaded() && says("LARP_PC_STREAMLINE_IAT")).then(main_exe_get_proc_address).flatten();
+    hooked.unwrap_or(GetProcAddress)
 }
 
 fn load(device: &ID3D12Device) -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let own = folder()?;
     let library = own.join(LIBRARY);
     if !super::nvidia_files::signed(&library) {
@@ -690,27 +720,30 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     {
         check_ngx_path(&cache, Path::canonicalize)?;
     }
+    tries(|t| t.starts = t.starts.saturating_add(1));
     let name = wide(library.as_os_str());
     // SAFETY: a whole path with an end, of a signed library. It stays.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
     if module.is_null() {
         return Err(format!("{}: {}", library.display(), std::io::Error::last_os_error()));
     }
-    let (get_proc_address, routed_hooked) = proc_address_fn();
-    if super::unlock::loaded() {
-        match routed_hooked {
-            Some(true) => tracing::info!("Streamline: resolving exports through main executable's hooked GetProcAddress IAT"),
-            Some(false) => tracing::info!("Streamline: resolving exports through main executable's GetProcAddress IAT (unhooked)"),
-            None => tracing::info!("Streamline: main executable GetProcAddress IAT not found; using direct GetProcAddress"),
+    let mut get_proc_address: GetProcAddressFn = GetProcAddress;
+    if says("LARP_PC_STREAMLINE_IAT") {
+        if let Some(lookup) = main_exe_get_proc_address() {
+            let hooked = !std::ptr::fn_addr_eq(lookup, get_proc_address);
+            tracing::info!(hooked, "Streamline: resolving exports through the main executable's GetProcAddress IAT");
+            get_proc_address = lookup;
+        } else if super::unlock::loaded() {
+            tracing::warn!("Streamline: no usable main executable GetProcAddress import, using direct lookup");
         }
     }
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
         unsafe { get_proc_address(module, name.as_ptr().cast()) }.map(|f| f as *mut c_void).ok_or_else(|| format!("{LIBRARY} has no {}", name.to_string_lossy()))
     };
-    // Resolve all interposer exports before `slInit` (matching Classic) so hooks
-    // like MFG Unlocker's `GetProcAddress` install `slGetFeatureFunction` and
-    // `slSetTagForFrame` dynamic gateways prior to initialization.
+    // Resolve all interposer exports before `slInit` (matching Classic, Ememas07/tequila PR #74
+    // `411b8f3`, GPL-3.0-or-later) so hooks like MFG Unlocker's `GetProcAddress` install
+    // `slGetFeatureFunction` and `slSetTagForFrame` dynamic gateways prior to initialization.
     // SAFETY: the exports by their header, `sl_core_api.h`.
     let (
         begin,
@@ -1119,13 +1152,9 @@ pub(super) fn offers(ngx: Result<u32, String>) -> Result<u32, String> {
     if !active() {
         return ngx;
     }
-    // Skip querying `slDLSSGGetState` at init before the swapchain exists when
-    // MFG Unlocker is loaded (matching Classic): calling it early triggers
-    // Streamline's unsynchronized warning and latches the DLSS-G wrapper before
-    // `slUpgradeInterface`.
-    let held = std::env::var("LARP_MFG_STREAMLINE_MOST").ok().as_deref().map(str::trim) == Some("1");
-    if !(super::unlock::loaded() && !held) {
-        // (It is asked here for how many it makes, which counts from then on.)
+    // (It is asked here for how many it makes, which counts from then on. Not with an unlocker: there is no window yet, and the question alone sets up what
+    // the unlocker is to change first. Nobody goes by the answer then: `unlock::most`.)
+    if !super::unlock::makes_most() {
         dlssg_state();
     }
     Ok(most(ngx.unwrap_or(1)))
@@ -1360,6 +1389,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn its_first_pictures_come_when_the_world_has_stood_for_a_while() {
+        let begin = Instant::now();
+        let at = |ms: u64| begin + Duration::from_millis(ms);
+        // Frames of 16 ms after a load whose first ones are long.
+        let mut calm = Calm::default();
+        assert!(!calm.waits());
+        assert!([0, 1160, 1380].iter().all(|&ms| !calm.stands(at(ms))) && calm.waits());
+        let came = (1..).map(|n| 1380 + 16 * n).find(|&ms| calm.stands(at(ms))).unwrap();
+        assert!((4160..4400).contains(&came), "{came}");
+        assert!(!calm.waits());
+        // It is there from then on: a menu or a long frame does not send it away.
+        assert!(calm.stands(at(60_000)) && calm.stands(at(61_000)));
+        // A menu between starts it over.
+        let mut calm = Calm::default();
+        assert!((0..100).all(|n| !calm.stands(at(16 * n))));
+        assert!((0..180).all(|n| !calm.stands(at(5000 + 16 * n))));
+        assert!(calm.stands(at(8010)));
+        // Where every frame is long it comes all the same.
+        let mut calm = Calm::default();
+        assert_eq!((0..).map(|n| 300 * n).find(|&ms| calm.stands(at(ms))), Some(15_000));
+    }
+
+    #[test]
+    fn two_ends_at_its_first_pictures_or_before_them_are_enough() {
+        assert_eq!(Tries::read("1 2\n"), Tries { starts: 1, pictures: 2 });
+        assert_eq!([Tries::read(""), Tries::read("x")], [Tries::default(); 2]);
+        assert!(!Tries { starts: 1, pictures: 1 }.too_many());
+        assert!(Tries { starts: 2, pictures: 0 }.too_many() && Tries { starts: 0, pictures: 2 }.too_many());
+        // The player's own end is none, and what is on disk says so.
+        let folder = std::env::temp_dir().join(format!("tequila-streamline-tries-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        remembers_in(&folder);
+        let kept = || Tries::read(&std::fs::read_to_string(folder.join("streamline-tries.txt")).unwrap());
+        tries(|t| (t.starts, t.pictures) = (1, 2));
+        assert!(kept().too_many());
+        // A start without it, ended well: what its pictures did is still known, whatever else went wrong is not held against it.
+        ended(false);
+        assert_eq!(kept(), Tries { starts: 0, pictures: 2 });
+        assert!(kept().too_many());
+        ended(true);
+        assert_eq!(kept(), Tries::default());
+        tries(|t| t.pictures = 1);
+        picked();
+        assert_eq!(kept(), Tries::default());
+        // Normal presents clear the load marker independently of the first successful generated pictures.
+        tries(|t| (t.starts, t.pictures) = (1, 2));
+        for _ in 1..ENOUGH {
+            presented(false);
+        }
+        assert_eq!(kept(), Tries { starts: 1, pictures: 2 });
+        presented(false);
+        assert_eq!(kept(), Tries { starts: 0, pictures: 2 });
+        for _ in 1..ENOUGH {
+            presented(true);
+        }
+        assert!(kept().too_many());
+        presented(true);
+        assert_eq!(kept(), Tries::default());
+        *TRIES.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_saved_backend_does_not_retry_an_unfinished_start() {
+        for backend in [None, Some("auto"), Some("streamline"), Some("sl")] {
+            assert!(stays_out(backend, true).unwrap().contains("Pick Streamline again"));
+            assert!(stays_out(backend, false).is_none());
+        }
+        assert!(stays_out(Some("tequila"), false).is_some() && stays_out(Some("ngx"), false).is_some());
+    }
+
+    #[test]
     fn its_folder_is_the_first_that_is_named_or_lies_near() {
         let root = std::env::temp_dir().join(format!("tequila-streamline-{}", std::process::id()));
         // (The launcher's: this program lies in a folder of its own.)
@@ -1555,89 +1656,21 @@ mod tests {
     }
 
     #[test]
-    fn finds_get_proc_address_in_main_exe_iat_and_rejects_bad_headers() {
-        let mut pe = vec![0u8; 0x1000];
-        pe[0..2].copy_from_slice(b"MZ");
-        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        let file = 0x84usize;
-        let opt = file + 20;
-        pe[file + 16..file + 18].copy_from_slice(&240u16.to_le_bytes());
-        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
-        pe[opt + 56..opt + 60].copy_from_slice(&0x1000u32.to_le_bytes());
-        pe[opt + 108..opt + 112].copy_from_slice(&2u32.to_le_bytes());
-        // Import directory at RVA 0x200, size 40 (1 descriptor + null terminator)
-        pe[opt + 112 + 8..opt + 112 + 12].copy_from_slice(&0x200u32.to_le_bytes());
-        pe[opt + 112 + 12..opt + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
-        // Descriptor: ILT=0x240, Name=0x280, IAT=0x260
-        pe[0x200..0x204].copy_from_slice(&0x240u32.to_le_bytes());
-        pe[0x20c..0x210].copy_from_slice(&0x280u32.to_le_bytes());
-        pe[0x210..0x214].copy_from_slice(&0x260u32.to_le_bytes());
-        // DLL name: api-ms-win-core-libraryloader-l1-2-0.dll
-        let dll = b"api-ms-win-core-libraryloader-l1-2-0.dll\0";
-        pe[0x280..0x280 + dll.len()].copy_from_slice(dll);
-        // Hint/Name at 0x2C0
-        let sym = b"\0\0GetProcAddress\0";
-        pe[0x2c0..0x2c0 + sym.len()].copy_from_slice(sym);
-        // ILT entry points to 0x2C0
-        pe[0x240..0x248].copy_from_slice(&0x2C0u64.to_le_bytes());
-        // Hooked IAT slot value
-        let hooked_ptr = 0x1234_5678_9ABC_DEF0u64;
-        pe[0x260..0x268].copy_from_slice(&hooked_ptr.to_le_bytes());
-
-        // SAFETY: self-contained buffer with valid length.
-        let found = unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "GetProcAddress") };
-        assert_eq!(found, Some(hooked_ptr as usize));
-
-        // Missing symbol returns None.
-        let missing = unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "NoSuchFunc") };
-        assert_eq!(missing, None);
-
-        // Truncated / malformed buffer returns None safely.
-        assert_eq!(unsafe { find_iat_import(pe.as_ptr() as usize, 16, "GetProcAddress") }, None);
-        pe[0] = b'X';
-        assert_eq!(unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "GetProcAddress") }, None);
-    }
-
-    #[test]
-    fn finds_get_proc_address_when_size_of_image_shrunk_below_pcdata() {
-        let mut pe = vec![0u8; 0x2000];
-        pe[0..2].copy_from_slice(b"MZ");
-        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        let file = 0x84usize;
-        let opt = file + 20;
-        // 1 section (.pcdata) covering 0x1000..0x2000.
-        pe[file + 2..file + 4].copy_from_slice(&1u16.to_le_bytes());
-        pe[file + 16..file + 18].copy_from_slice(&240u16.to_le_bytes());
-        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
-        // Simulate shrunk OptionalHeader.SizeOfImage below .pcdata VA.
-        pe[opt + 56..opt + 60].copy_from_slice(&0x1000u32.to_le_bytes());
-        pe[opt + 108..opt + 112].copy_from_slice(&2u32.to_le_bytes());
-        // Import directory inside .pcdata at RVA 0x1200.
-        pe[opt + 112 + 8..opt + 112 + 12].copy_from_slice(&0x1200u32.to_le_bytes());
-        pe[opt + 112 + 12..opt + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
-        // Section header table right after optional header (opt + 240).
-        let sec = opt + 240;
-        pe[sec..sec + 8].copy_from_slice(b".pcdata\0");
-        pe[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
-        pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
-        pe[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
-        // Descriptor: ILT=0x1240, Name=0x1280, IAT=0x1260
-        pe[0x1200..0x1204].copy_from_slice(&0x1240u32.to_le_bytes());
-        pe[0x120c..0x1210].copy_from_slice(&0x1280u32.to_le_bytes());
-        pe[0x1210..0x1214].copy_from_slice(&0x1260u32.to_le_bytes());
-        let dll = b"api-ms-win-core-libraryloader-l1-2-0.dll\0";
-        pe[0x1280..0x1280 + dll.len()].copy_from_slice(dll);
-        let sym = b"\0\0GetProcAddress\0";
-        pe[0x12c0..0x12c0 + sym.len()].copy_from_slice(sym);
-        pe[0x1240..0x1248].copy_from_slice(&0x12c0u64.to_le_bytes());
-        let hooked_ptr = 0x0000_7FF8_1234_5678u64;
-        pe[0x1260..0x1268].copy_from_slice(&hooked_ptr.to_le_bytes());
-
-        assert_eq!(pe_sections_end(&pe[..0x1000]), Some(0x2000));
-        // SAFETY: self-contained buffer with valid length.
-        let found = unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "GetProcAddress") };
-        assert_eq!(found, Some(hooked_ptr as usize));
+    fn only_a_named_loader_import_with_a_complete_slot_can_route_streamline() {
+        use larp_pe::{ImportEntry, ImportModule, ImportSymbol};
+        let find = |dll: &str, name: &str, slot| {
+            let entries = vec![
+                ImportEntry { symbol: ImportSymbol::Ordinal(1), iat_slot_rva: 16 },
+                ImportEntry { symbol: ImportSymbol::Name { name: name.into(), hint: 0 }, iat_slot_rva: slot },
+            ];
+            loader_slot(&[ImportModule { dll: dll.into(), entries }], 0x1000)
+        };
+        assert_eq!(find("KERNEL32.DLL", "GetProcAddress", 0xff8), Some(0xff8));
+        assert_eq!(find("api-ms-win-core-libraryloader-l1-2-0.dll", "GetProcAddress", 128), Some(128));
+        assert_eq!(find("other.dll", "GetProcAddress", 128), None);
+        assert_eq!(find("kernel32.dll", "LoadLibraryW", 128), None);
+        for slot in [0, 0xff9, u32::MAX] {
+            assert_eq!(find("kernel32.dll", "GetProcAddress", slot), None);
+        }
     }
 }

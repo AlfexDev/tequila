@@ -152,17 +152,10 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
         (!library.is_null()).then_some((library, path))
     });
     let (library, path) = found.ok_or("the driver has no part for it")?;
-    let (get_proc_address, routed_hooked) = super::streamline::proc_address_fn();
-    if super::unlock::loaded() {
-        match routed_hooked {
-            Some(true) => tracing::info!("DLSS: resolving _nvngx.dll exports through main executable's hooked GetProcAddress IAT"),
-            Some(false) => tracing::info!("DLSS: resolving _nvngx.dll exports through main executable's GetProcAddress IAT (unhooked)"),
-            None => tracing::info!("DLSS: main executable GetProcAddress IAT not found; using direct GetProcAddress for _nvngx.dll"),
-        }
-    }
+    let lookup = super::streamline::lookup();
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
-        unsafe { get_proc_address(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
+        unsafe { lookup(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
     };
     // SAFETY: the exports by their header.
     let (init, able, ngx) = unsafe {
@@ -838,12 +831,10 @@ fn plain_ones() -> (u32, bool) {
 const A_MENU: u64 = 3600;
 /// Ray Reconstruction's feature goes when nobody has wanted it for so many pictures.
 const UNWANTED: u32 = 300;
-/// Shorter debounce when card memory is short, avoiding instant teardown on transient flips.
-const UNWANTED_SHORT: u32 = 30;
 
-fn should_release_rr(unwanted: u32, short: bool) -> bool {
-    let unwanted_limit = if short { UNWANTED_SHORT } else { UNWANTED };
-    unwanted >= unwanted_limit
+// Ememas07/tequila (GPL-3.0-or-later). Wait for RR's own pressure debounce before reclaiming it.
+fn release_rr(unwanted: u32, short: bool, release_on_pressure: bool) -> bool {
+    unwanted >= UNWANTED || (unwanted != 0 && short && release_on_pressure)
 }
 
 /// What Ray Reconstruction wants to know of the surfaces, out of the engine's textures.
@@ -1020,7 +1011,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         asked.last = asked.last.filter(|rays| *rays);
     }
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
-    if should_release_rr(asked.unwanted, super::card::short()) || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
+    static RELEASE: OnceLock<bool> = OnceLock::new();
+    let idle = release_rr(asked.unwanted, super::card::short(), *RELEASE.get_or_init(|| says("LARP_PC_RR_RELEASE_ON_SHORT")));
+    if idle || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
         if asked.rays.is_some() && !rr::on() {
             rr::forget_guides();
         }
@@ -1326,6 +1319,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 mod tests {
     use super::*;
 
+    #[test]
+    fn pressure_releases_only_inactive_rr_without_waiting_for_idle() {
+        assert!(!release_rr(0, true, true));
+        assert!(release_rr(1, true, true));
+        assert!(!release_rr(1, false, true));
+        assert!(!release_rr(1, true, false));
+        assert!(release_rr(UNWANTED, false, false));
+    }
+
     /// The cases of Tequila's own test.
     #[test]
     fn a_picture_stays_for_a_moment_only() {
@@ -1429,16 +1431,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn rr_release_debounces_under_short_memory() {
-        assert!(!should_release_rr(1, true));
-        assert!(!should_release_rr(UNWANTED_SHORT - 1, true));
-        assert!(should_release_rr(UNWANTED_SHORT, true));
-        assert!(!should_release_rr(UNWANTED_SHORT, false));
-        assert!(!should_release_rr(UNWANTED - 1, false));
-        assert!(should_release_rr(UNWANTED, false));
     }
 
     #[test]

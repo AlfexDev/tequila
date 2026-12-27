@@ -18,6 +18,7 @@
 //! the stub calls a second routine with the function's `rax` and a slot to
 //! put the real return address in, and returns there with `rax` and xmm0
 //! as the function left them.
+//! Chaining an existing script update hook adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -185,8 +186,8 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 /// 14-byte `FF 25 00 00 00 00 <abs64>` used by VISE / MinHook).
 ///
 /// # Safety
-/// `entry` is mapped executable code that no thread runs yet, and holds a
-/// complete jump instruction in one of the two supported forms.
+/// `entry` is mapped executable code that no thread runs yet, and holds
+/// at least 14 readable bytes. Unsupported entries are left untouched.
 pub unsafe fn hook_existing_jmp(entry: usize, before: Before) -> Result<()> {
     // SAFETY: the caller's mapped code (14 bytes for the RIP-relative indirect jmp form).
     let found = unsafe { std::slice::from_raw_parts(entry as *const u8, 14) };
@@ -257,7 +258,7 @@ mod tests {
     }
 
     unsafe extern "C" fn existing_target() -> u64 {
-        ORDER.fetch_add(1, Ordering::SeqCst);
+        ORDER.store(ORDER.load(Ordering::SeqCst) * 10 + 1, Ordering::SeqCst);
         42
     }
 
@@ -282,7 +283,7 @@ mod tests {
             ORDER.store(0, Ordering::SeqCst);
             let f: extern "system" fn() -> u64 = std::mem::transmute(entry_abs);
             assert_eq!(f(), 42);
-            assert_eq!(ORDER.load(Ordering::SeqCst), 11);
+            assert_eq!(ORDER.load(Ordering::SeqCst), 101);
         }
 
         // Case 2: E9 rel32 (relative jump to a nearby relay holding FF 25 abs64).
@@ -300,7 +301,7 @@ mod tests {
             ORDER.store(0, Ordering::SeqCst);
             let f: extern "system" fn() -> u64 = std::mem::transmute(entry_rel);
             assert_eq!(f(), 42);
-            assert_eq!(ORDER.load(Ordering::SeqCst), 11);
+            assert_eq!(ORDER.load(Ordering::SeqCst), 101);
         }
 
         // Case 3: unrecognized bytes are refused cleanly.

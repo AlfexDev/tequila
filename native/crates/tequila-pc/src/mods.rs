@@ -9,7 +9,7 @@
 //! `LARP_HOST_NAME=<file name>` ([`host_name`]): the main module goes by that
 //! name while all of this loads.
 //!
-//! Classic-to-Native mod compatibility:
+//! Classic-to-Native mod compatibility (LARP_MOD_COMPAT=0 restores the legacy loader and disables hook chaining):
 //! - Registered DLL search directories include `<tequila_root>` and every active mods folder via `AddDllDirectory`.
 //! - When loading mods from `<tequila_root>` (not `native\`), `PEB.Ldr` `FullDllName` is temporarily redirected to `<tequila_root>\tequila.exe`
 //!   (`LARP_MOD_COMPAT_PATH=0` disables; `LARP_HOST_NAME` always takes precedence).
@@ -29,6 +29,7 @@
 //!
 //! The game's program is there already when a mod loads. If one changes a place in it that we change too, ours finds other bytes there and the game does
 //! not start: then [`blamed`] names the mods.
+//! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -64,15 +65,9 @@ enum ModEvent {
     Summary { loaded: usize, failed: usize, disabled: usize },
 }
 
-/// Case-insensitive path comparison helper on Windows/other OS.
-trait PathEqIgnoreCase {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
-}
-
-impl PathEqIgnoreCase for Path {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
-        self.as_os_str().to_string_lossy().eq_ignore_ascii_case(&other.as_os_str().to_string_lossy())
-    }
+/// Disable classic mod compatibility independently of the regular mods folder.
+pub(crate) fn compat_enabled() -> bool {
+    !std::env::var("LARP_MOD_COMPAT").is_ok_and(|v| asks_off(&v))
 }
 
 fn compat_path_enabled() -> bool {
@@ -148,8 +143,8 @@ fn add_dll_dir(dir: &Path) {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated UTF-16 directory path; cookie is intentionally leaked for process lifetime.
     let cookie = unsafe { AddDllDirectory(wide.as_ptr()) };
-    if !cookie.is_null() {
-        tracing::debug!(dir = %dir.display(), "mods: registered DLL search directory");
+    if cookie.is_null() {
+        tracing::warn!(dir = %dir.display(), error = %std::io::Error::last_os_error(), "mods: cannot register DLL search directory");
     }
 }
 
@@ -157,7 +152,7 @@ fn add_dll_dir(dir: &Path) {
 fn add_dll_dir(_dir: &Path) {}
 
 #[cfg(windows)]
-fn load_library_ex(path: &Path) -> Result<(), u32> {
+fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
@@ -169,6 +164,11 @@ fn load_library_ex(path: &Path) -> Result<(), u32> {
         fn GetLastError() -> u32;
     }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    if !compat {
+        // SAFETY: flags zero uses the original LoadLibraryW search order.
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        return if handle.is_null() { Err(unsafe { GetLastError() }) } else { Ok(()) };
+    }
     without_load_dialogs(|| {
         // First try modern search dirs (DLL dir + AddDllDirectory folders + System32).
         // SAFETY: NUL-terminated UTF-16 path; module stays loaded for the process.
@@ -182,6 +182,11 @@ fn load_library_ex(path: &Path) -> Result<(), u32> {
         if !handle.is_null() {
             return Ok(());
         }
+        let code = unsafe { GetLastError() };
+        // Do not run a failing DLL initializer twice. Only retry a missing dependency or unsupported flags.
+        if !matches!(code, 126 | 87) {
+            return Err(code);
+        }
         // Fallback to LOAD_WITH_ALTERED_SEARCH_PATH for legacy DLLs expecting standard search order.
         let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         if handle.is_null() {
@@ -194,7 +199,7 @@ fn load_library_ex(path: &Path) -> Result<(), u32> {
 }
 
 #[cfg(not(windows))]
-fn load_library_ex(_path: &Path) -> Result<(), u32> {
+fn load_library_ex(_path: &Path, _compat: bool) -> Result<(), u32> {
     Err(0)
 }
 
@@ -230,6 +235,7 @@ fn patch_pe_header_bytes(head: &mut [u8], original_size_of_image: u32, original_
 /// Patches only the in-memory PE optional header's `SizeOfImage` in `head`
 /// (leaving `AddressOfEntryPoint` untouched) so `.pcdata` stays inside the
 /// advertised image bounds after mod loaders finish scanning.
+/// Ported from Ememas07/tequila PR #66 (`411b8f3`, GPL-3.0-or-later).
 fn patch_pe_size_of_image_bytes(head: &mut [u8], size_of_image: u32) -> Result<(), String> {
     let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
     let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
@@ -255,7 +261,9 @@ fn patch_pe_header_compat(base: usize, original_size_of_image: u32, original_ent
         }
         let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
         let res = patch_pe_header_bytes(head, original_size_of_image, original_entry_rva);
-        let _ = VirtualProtect(base as *const _, 0x1000, old, &mut old);
+        if VirtualProtect(base as *const _, 0x1000, old, &mut old) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "mods: could not restore PE header protection");
+        }
         res
     }
 }
@@ -276,7 +284,9 @@ fn patch_pe_size_of_image(base: usize, size_of_image: u32) -> Result<(), String>
         }
         let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
         let res = patch_pe_size_of_image_bytes(head, size_of_image);
-        let _ = VirtualProtect(base as *const _, 0x1000, old, &mut old);
+        if VirtualProtect(base as *const _, 0x1000, old, &mut old) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "mods: could not restore PE header protection");
+        }
         res
     }
 }
@@ -339,7 +349,7 @@ fn vise_handoff(base: usize, root_dir: Option<&Path>, vise_proxy_loaded: bool) -
             } else {
                 None
             };
-            match load_library_ex(&candidate) {
+            match load_library_ex(&candidate, true) {
                 Ok(()) => {
                     core = unsafe { GetModuleHandleW(core_name.as_ptr()) };
                     loaded_directly = !core.is_null();
@@ -368,6 +378,8 @@ fn vise_handoff(base: usize, root_dir: Option<&Path>, vise_proxy_loaded: bool) -
             let set_img: SetGameImageFn = std::mem::transmute(set_img);
             set_img(base as *const c_void, mapped_size);
             tracing::info!(base = format_args!("{base:#x}"), mapped_size = format_args!("{mapped_size:#x}"), "mods: handed HUSTLER2 image to vise_core_set_game_image");
+        } else {
+            tracing::warn!("mods: vise_core.dll has no vise_core_set_game_image export");
         }
         if loaded_directly
             && let Some(root) = root_dir
@@ -378,6 +390,8 @@ fn vise_handoff(base: usize, root_dir: Option<&Path>, vise_proxy_loaded: bool) -
                 let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
                 let rc = bootstrap(root_wide.as_ptr());
                 tracing::info!(root = %root.display(), rc, "mods: called vise_core_bootstrap");
+            } else {
+                tracing::warn!("mods: vise_core.dll has no vise_core_bootstrap export");
             }
         }
     }
@@ -472,7 +486,12 @@ fn load_from(dirs: &[PathBuf], load: impl FnMut(&Path) -> Result<(), u32>, mut e
         event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
         return;
     }
-    let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_default();
+    let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_else(|why| {
+        if dir.is_dir() {
+            tracing::warn!(dir = %dir.display(), error = %why, "mods: could not list files");
+        }
+        Vec::new()
+    });
     let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
     let (mut loaded, mut failed, mut left, mut disabled) = (0, 0, 0, 0);
     load_folders(folders, load, |e| {
@@ -542,20 +561,20 @@ fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
 /// Loads classic drop-in proxy DLLs (`xinput1_4.dll`, `winmm.dll`, `dinput8.dll`, `version.dll`)
 /// that lie beside root `tequila.exe` (one folder above `native\`), skipping any that also exist
 /// inside `native\` (which Windows loads directly). Returns `(loaded_names, xinput_loaded)`.
-fn load_root_proxies(program: &Path, compat_path: bool) -> (Vec<String>, bool) {
+fn load_root_proxies(program: &Path, compat: bool, compat_path: bool) -> (Vec<String>, bool) {
     let Some(root) = tequilas(program).filter(|&dir| dir != program) else {
         return (Vec::new(), false);
     };
     let mut loaded = Vec::new();
     let mut xinput_loaded = false;
     let root_exe = root.join("tequila.exe");
-    for name in ROOT_PROXIES {
+    for name in if compat { ROOT_PROXIES } else { &["winmm.dll"] } {
         let proxy = root.join(name);
         if !proxy.is_file() || program.join(name).is_file() {
             continue;
         }
         let _path_guard = if compat_path { Some(host_name::apply_path(&root_exe)) } else { None };
-        match load_library_ex(&proxy) {
+        match load_library_ex(&proxy, compat) {
             Ok(()) => {
                 tracing::info!(path = %proxy.display(), "mods: classic root proxy beside tequila.exe loaded");
                 loaded.push((*name).to_owned());
@@ -578,30 +597,33 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
     let root_dir = program.as_deref().and_then(tequilas).map(Path::to_owned);
     let folder = |variable: &str| std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
-    let _name = host_name::apply();
-    let compat_path = compat_path_enabled() && host_name::configured().is_none();
     let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
     if larp_modman::env_off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    if let Some(root) = &root_dir {
-        add_dll_dir(root);
+    if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
+        report(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
+        return;
     }
-    for dir in &dirs {
-        add_dll_dir(dir);
+    let _name = host_name::apply();
+    let compat = compat_enabled();
+    let compat_path = compat && compat_path_enabled() && host_name::configured().is_none();
+    if compat {
+        for dir in root_dir.iter().chain(&dirs) {
+            add_dll_dir(dir);
+        }
     }
     let (mut loaded, vise_proxy_loaded) = match program.as_deref() {
-        Some(prog) => load_root_proxies(prog, compat_path),
+        Some(prog) => load_root_proxies(prog, compat, compat_path),
         None => (Vec::new(), false),
     };
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
 
-    let all_off = dirs.iter().any(|dir| larp_modman::is_all_off(dir));
-    let has_mod_files = !all_off && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| !f.is_empty()));
+    let has_mod_files = compat && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| !f.is_empty()));
     let base = process_base();
-    let vise_present = if !all_off && base != 0 {
+    let vise_present = if compat && base != 0 {
         vise_handoff(base, root_dir.as_deref(), vise_proxy_loaded)
     } else {
         vise_proxy_loaded
@@ -627,7 +649,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
     let load_one = |path: &Path| -> Result<(), u32> {
         let outside_native = match (program.as_deref(), path.parent()) {
-            (Some(prog), Some(parent)) => !parent.eq_ignore_ascii_case(prog),
+            (Some(prog), Some(parent)) => !parent.starts_with(prog),
             _ => false,
         };
         let _path_guard = if compat_path && outside_native {
@@ -635,7 +657,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         } else {
             None
         };
-        load_library_ex(path)
+        load_library_ex(path, compat)
     };
     load_from(&dirs, load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
@@ -809,6 +831,14 @@ mod tests {
     }
 
     #[test]
+    fn external_input_mod_names_match_case_insensitively() {
+        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi"] {
+            assert!(super::is_external_input_mod_name(name), "expected {name} to match");
+        }
+        assert!(!super::is_external_input_mod_name("worldsmith.dll"));
+    }
+
+    #[test]
     fn an_error_at_the_start_names_the_mods() {
         assert_eq!(with_mods("it is another at +1".into(), &[]), "it is another at +1");
         let said = with_mods("it is another at +1".into(), &["a.dll".into(), "b.asi".into()]);
@@ -964,14 +994,6 @@ mod tests {
         assert_eq!(u32::from_le_bytes(head[0x150..0x154].try_into().unwrap()), 0x1234_5000);
         head[0x100..0x104].copy_from_slice(b"NOPE");
         assert!(super::patch_pe_header_bytes(&mut head, 1, 2).is_err());
-    }
-
-    #[test]
-    fn external_input_mod_names_match_case_insensitively() {
-        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi"] {
-            assert!(super::is_external_input_mod_name(name), "expected {name} to match");
-        }
-        assert!(!super::is_external_input_mod_name("worldsmith.dll"));
     }
 
     #[test]

@@ -83,6 +83,9 @@ pub(super) fn apply_path(target_path: &std::path::Path) -> Guard {
             return Guard { _renamed: None };
         }
         let renamed = imp::rename_main_module_path(target_path, &base_name);
+        if renamed.is_none() {
+            tracing::warn!(path = %target_path.display(), "mods: host path could not be changed");
+        }
         Guard { _renamed: renamed }
     }
     #[cfg(not(windows))]
@@ -234,6 +237,9 @@ mod imp {
         let _lock = LoaderLock::take()?;
         let full_wide: Vec<u16> = full_path.as_os_str().encode_wide().collect();
         let base_wide: Vec<u16> = base_name.encode_utf16().collect();
+        if full_wide.len().max(base_wide.len()) >= usize::from(u16::MAX) / 2 {
+            return None;
+        }
         // SAFETY: the loader lock is held; the entry's strings are its own
         // UNICODE_STRINGs. The new buffers are leaked so readers never see freed memory.
         unsafe {

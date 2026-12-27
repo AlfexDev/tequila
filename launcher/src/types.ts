@@ -1,25 +1,6 @@
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Trophies' | 'Console'
 
-/** A .dll or .asi in the mods folder, as `src-tauri/src/mods.rs` sends it. */
-export interface ModRow {
-  name: string
-  path: string
-  kind: 'dll' | 'asi'
-  size: number
-  enabled: boolean
-  /** 1-based load position; null while disabled. */
-  position: number | null
-}
-
-export interface ModList {
-  dir: string
-  allOff: boolean
-  envOff: boolean
-  /** Set when the mods folder is inside the game folder, which is never written to. */
-  gameFolder: string | null
-  mods: ModRow[]
-}
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -61,6 +42,10 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
+  trophies: boolean
+  trophySize: string
+  trophyPlace: string
+  trophyVolume: string
   keyboardMouse: boolean
   ultrawide: boolean
   allowTearing: boolean
@@ -275,10 +260,11 @@ export interface Bindings {
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
-  /** Lines the game's own menus or third-party mods write (`Walk`, `INPUT_*`, ...): sent back as they came. */
+  /** Unmanaged game and third-party settings preserved across saves. */
   others: [string, string][]
-  /** Non-`Key = Value` lines (`[Section]`, `;` comments) preserved across saves. */
   extraLines?: string[]
+  extraKeys?: Record<string, string[]>
+  warnings?: string[]
 }
 
 export interface BindingsPayload {
@@ -356,6 +342,28 @@ export interface VodkaImportReport {
   config: Config
 }
 
+export interface AutoShaderImportReport {
+  imported: boolean
+  filesCopied: number
+  bytesCopied: number
+  source: string | null
+  summary: string
+}
+
+export interface ReportEntry {
+  name: string
+  size: number
+}
+
+export interface ProblemReport {
+  name: string
+  size: number
+  files: ReportEntry[]
+  sessions: (number | null)[]
+  summary: string
+}
+
+// Adapted from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
 export interface TequilaImportOptions {
   saves: boolean
   mods: boolean
@@ -390,30 +398,9 @@ export interface TequilaInstallPreview {
   detectedOptionsSummary: string
 }
 
-export interface AutoShaderImportReport {
-  imported: boolean
-  filesCopied: number
-  bytesCopied: number
-  source: string | null
-  summary: string
-}
-
 export interface TequilaImportReport {
   filesCopied: number
   backupPath: string
   importedSections: string[]
   config: Config
-}
-
-export interface ReportEntry {
-  name: string
-  size: number
-}
-
-export interface ProblemReport {
-  name: string
-  size: number
-  files: ReportEntry[]
-  sessions: (number | null)[]
-  summary: string
 }

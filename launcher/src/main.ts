@@ -8,6 +8,7 @@ import cinemaStageUrl from './assets/cinema-stage.jpg'
 import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
+import { initPicker } from './picker/picker'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -70,8 +71,6 @@ import type {
   LogFilter,
   LogLine,
   MfgStatus,
-  ModList,
-  ModRow,
   NativeProgress,
   NativeState,
   Package,
@@ -106,6 +105,11 @@ import './theme.css'
 import './style.css'
 import './shell.css'
 import './tequila-ui.css'
+import './mods/mods.css'
+import { createModsPage } from './mods/mods'
+import './trophies/trophies.css'
+import './picker/picker.css'
+import { createTrophiesPage } from './trophies/trophies'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
@@ -118,6 +122,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
   { id: 'Mods', label: 'Mods', icon: icons.mods },
+  { id: 'Trophies', label: 'Trophies', icon: icons.trophies },
   { id: 'Console', label: 'Console', icon: icons.console },
 ]
 
@@ -176,12 +181,6 @@ let lastReportName = ''
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
-let modList: ModList | undefined
-let modsError: string | undefined
-let modsBusy = false
-let modsRequest = 0
-/** A picked file that would replace an installed mod, waiting for confirmation. */
-let modReplace: string | undefined
 let settingsRequest = 0
 let hasSettingsBackup = false
 let presetBusy = false
@@ -1005,6 +1004,8 @@ function getTopbarSubtitle(): string {
     }
     case 'Mods':
       return 'Add, order and switch off the mods loaded with the game.'
+    case 'Trophies':
+      return 'Every trophy of the game, and how far you are.'
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
   }
@@ -2003,7 +2004,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   } else if (field.control === 'bias') {
     controlHtml = `
-      <input id="${id}" class="input" data-option="mipBias" list="bias-modes" spellcheck="false"
+      <input id="${id}" class="input" data-option="mipBias" data-suggest="bias-modes" autocomplete="off" spellcheck="false"
         value="${esc(val)}" placeholder="stable" aria-label="Mip bias mode or numeric offset">
       <datalist id="bias-modes">${field.choices?.map(([v]) => `<option value="${esc(v)}"></option>`).join('')}</datalist>`
   } else if (field.control === 'toggle') {
@@ -2345,6 +2346,8 @@ async function refreshBindings(notify = false): Promise<void> {
     bindingsExists = payload.exists
     if (notify) setNotice('Reloaded bindings.ini from disk.')
   } catch (error) {
+    bindingsState = undefined
+    capturingBind = null
     bindingsError = error instanceof Error ? error.message : String(error)
     if (notify) setNotice(error, true)
   } finally {
@@ -2579,24 +2582,25 @@ function renderAppearanceSection(): string {
 }
 
 function renderKeybindsTab(): string {
+  // These launch options are independent of bindings.ini, even if reading the file fails.
+  const launchControls = `
+    <div class="adv-section">
+      <h3 class="adv-section-title">General</h3>
+      <div class="flat-rows">${renderFieldByKey('keyboardMouse')}</div>
+    </div>
+
+    <div class="adv-section">
+      <h3 class="adv-section-title">DualSense Controller</h3>
+      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
+    </div>`
+
   if (bindingsLoading && !bindingsState) {
-    return `<div class="empty-state">Loading bindings.ini…</div>`
+    return `${launchControls}<div class="empty-state">Loading bindings.ini…</div>`
   }
   if (!bindingsState) {
-    return `
-      <div class="adv-section">
-        <h3 class="adv-section-title">General</h3>
-        <div class="flat-rows">${renderFieldByKey('keyboardMouse')}</div>
-      </div>
-
-      <div class="adv-section">
-        <h3 class="adv-section-title">DualSense Controller</h3>
-        <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
-      </div>
-
-      <div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
-        <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
-      </div>`
+    return `${launchControls}<div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
+      <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
+    </div>`
   }
   const b = bindingsState
   const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
@@ -2672,6 +2676,7 @@ function renderKeybindsTab(): string {
     .join('')
 
   return `
+    ${b.warnings?.length ? `<div class="callout" role="alert">${b.warnings.map(esc).join('<br>')}</div>` : ''}
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
         <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ' (will be created on edit)'}</span>
@@ -2689,15 +2694,7 @@ function renderKeybindsTab(): string {
       </div>
     </div>
 
-    <div class="adv-section">
-      <h3 class="adv-section-title">General</h3>
-      <div class="flat-rows">${renderFieldByKey('keyboardMouse')}</div>
-    </div>
-
-    <div class="adv-section">
-      <h3 class="adv-section-title">DualSense Controller</h3>
-      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
-    </div>
+    ${launchControls}
 
     <div class="adv-section">
       <h3 class="adv-section-title">Mouse, Aim &amp; Sprint</h3>
@@ -3611,164 +3608,32 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
  * Mods
  * ============================================================================ */
 
-function renderModRow(mod: ModRow, enabledCount: number, locked: boolean): string {
-  const name = esc(mod.name)
-  const lock = locked ? 'disabled' : ''
-  const position = mod.position ?? 0
-  const detail = mod.enabled ? `Loads ${position} of ${enabledCount}` : 'Disabled · not loaded'
-  const order = mod.enabled
-    ? `<button type="button" class="btn sm icon-only ghost" data-mod-move="${name}" data-mod-position="${position - 1}"
-         title="Load earlier" aria-label="Load ${name} earlier" ${locked || position <= 1 ? 'disabled' : ''}>${icons.chevronUp}</button>
-       <button type="button" class="btn sm icon-only ghost" data-mod-move="${name}" data-mod-position="${position + 1}"
-         title="Load later" aria-label="Load ${name} later" ${locked || position >= enabledCount ? 'disabled' : ''}>${icons.chevron}</button>`
-    : ''
+const modsPage = createModsPage({
+  config: () => config,
+  visible: () => tab === 'Mods',
+  redraw: () => renderPane(),
+  notice: setNotice,
+  esc,
+  formatBytes,
+  icons,
+})
 
-  return `
-    <article class="runtime-row">
-      <div class="runtime-info">
-        <div class="runtime-title-line">
-          <span class="dot ${mod.enabled ? 'ok' : 'hollow'}"></span>
-          <h2 class="runtime-title" title="${esc(mod.path)}">${name}</h2>
-          <span class="runtime-folder-tag">${esc(mod.kind.toUpperCase())}</span>
-        </div>
-        <p class="runtime-detail">${detail} · ${formatBytes(mod.size)}</p>
-      </div>
-      <div class="runtime-actions">
-        ${order}
-        <button type="button" class="btn sm ghost" data-mod-remove="${name}" ${lock}>Remove</button>
-        <label class="switch">
-          <input type="checkbox" data-mod-toggle="${name}" aria-label="Enable ${name}" ${mod.enabled ? 'checked' : ''} ${lock}>
-          <span class="switch-track"></span>
-        </label>
-      </div>
-    </article>`
-}
+/* ============================================================================
+ * Trophies
+ * ============================================================================ */
 
-function renderModsCallout(title: string, text: string, actions = ''): string {
-  return `
-    <div class="callout" role="note">
-      <div class="callout-body">
-        <span class="callout-icon">${icons.info}</span>
-        <p class="callout-text"><strong>${title}</strong> ${text}</p>
-      </div>
-      ${actions ? `<div class="callout-actions">${actions}</div>` : ''}
-    </div>`
-}
-
-function renderMods(): string {
-  const list = modList
-  const locked = modsBusy || !list || !!list.gameFolder
-  const enabledCount = list ? list.mods.filter(mod => mod.enabled).length : 0
-  const off = !!list && (list.allOff || list.envOff)
-
-  let summary = modsError ? 'Mods unavailable' : 'Reading the mods folder…'
-  if (list) {
-    if (off) summary = 'All mods are off'
-    else if (list.mods.length === 0) summary = 'No mods installed'
-    else summary = `${enabledCount} of ${list.mods.length} enabled`
-  }
-
-  let rows = `<div class="empty-state">${esc(modsError ?? 'Reading the mods folder…')}</div>`
-  if (list) {
-    rows = list.mods.length
-      ? list.mods.map(mod => renderModRow(mod, enabledCount, locked)).join('')
-      : '<div class="empty-state">No mods yet. Use “Add mod…” to copy a .dll or .asi file into the mods folder.</div>'
-  }
-
-  return `
-    <div class="runtimes-stack">
-      <section class="runtimes-header-bar">
-        <div class="runtimes-summary">
-          <div class="runtimes-summary-top">
-            <span class="card-title">Mods</span>
-            <span class="readiness-pill"><span class="dot ${list && !off ? 'ok' : 'warn'}"></span><span>${summary}</span></span>
-          </div>
-          ${list ? `<div class="runtimes-dir"><span class="runtimes-dir-text" title="${esc(list.dir)}">${esc(list.dir)}</span></div>` : ''}
-        </div>
-        <div class="runtimes-top-actions">
-          <button type="button" class="btn sm primary" data-action="mods-add" ${locked ? 'disabled' : ''}>${icons.upload}<span>Add mod…</span></button>
-          <button type="button" class="btn sm" data-action="mods-folder" ${list ? '' : 'disabled'}>${icons.folder}<span>Open folder</span></button>
-          <button type="button" class="btn sm" data-action="mods-refresh">${icons.refresh}<span>Refresh</span></button>
-          <button type="button" class="btn sm" data-action="${list?.allOff ? 'mods-all-on' : 'mods-all-off'}" ${locked ? 'disabled' : ''}>${list?.allOff ? 'Turn mods back on' : 'Turn all mods off'}</button>
-        </div>
-      </section>
-      ${renderModsCallout(
-        'Mods are native code with full access to your PC.',
-        'Only install mods from sources you trust. Changes apply the next time the game starts.',
-      )}
-      ${list?.envOff ? renderModsCallout('LARP_NO_MODS=1 is set.', 'No mod loads until you remove that environment variable and restart the launcher.') : ''}
-      ${list?.gameFolder ? renderModsCallout('Read only.', 'tequila.exe is inside the game folder, where Tequila never writes. Move tequila.exe out of it to manage mods here.') : ''}
-      ${modReplace ? renderModsCallout(
-        `${esc(baseName(modReplace))} is already installed.`,
-        'Replace it? The old copy is moved to mods\\removed.',
-        `<button type="button" class="btn sm primary" data-action="mods-replace" ${locked ? 'disabled' : ''}>Replace</button>
-         <button type="button" class="btn sm ghost" data-action="mods-replace-cancel">Cancel</button>`,
-      ) : ''}
-      <section class="card" aria-label="Installed mods">${rows}</section>
-    </div>`
-}
-
-async function refreshMods(): Promise<void> {
-  const request = ++modsRequest
-  try {
-    const next = await invoke<ModList>('list_mods', { config })
-    if (request !== modsRequest) return
-    modList = next
-    modsError = undefined
-  } catch (error) {
-    if (request !== modsRequest) return
-    modList = undefined
-    modsError = String(error)
-  }
-  if (tab === 'Mods') renderPane()
-}
-
-/** Runs one command that changes the mods folder and shows the list it returns. */
-async function changeMods(command: string, args: Record<string, unknown>): Promise<boolean> {
-  if (modsBusy) return false
-  modsBusy = true
-  const request = ++modsRequest
-  let changed = false
-  try {
-    const next = await invoke<ModList>(command, { config, ...args })
-    changed = true
-    if (request === modsRequest) {
-      modList = next
-      modsError = undefined
-    }
-  } catch (error) {
-    setNotice(error, true)
-  }
-  modsBusy = false
-  // After a failure, read the folder again so the switches show what is on disk.
-  if (!changed) await refreshMods()
-  if (tab === 'Mods') renderPane()
-  return changed
-}
-
-async function addMod(source: string, overwrite: boolean): Promise<void> {
-  modReplace = undefined
-  if (await changeMods('add_mod', { source, overwrite })) {
-    setNotice(`Added ${baseName(source)}. It loads the next time the game starts.`)
-  }
-}
-
-async function pickMod(): Promise<void> {
-  const chosen = await open({
-    title: 'Add a mod (only from a source you trust)',
-    directory: false,
-    multiple: false,
-    filters: [{ name: 'Mods', extensions: ['dll', 'asi'] }],
-  })
-  if (typeof chosen !== 'string') return
-  const name = baseName(chosen).toLowerCase()
-  if (modList?.mods.some(mod => mod.name.toLowerCase() === name)) {
-    modReplace = chosen
-    renderPane()
-    return
-  }
-  await addMod(chosen, false)
-}
+const trophiesPage = createTrophiesPage({
+  config: () => config,
+  recording: () => config.launch.trophies,
+  visible: () => tab === 'Trophies',
+  redraw: () => renderPane(),
+  notice: setNotice,
+  esc,
+  row: renderFieldByKey,
+  look: () => config.launch,
+  places: launchFields.find(field => field.key === 'trophyPlace')?.choices ?? [],
+  icons,
+})
 
 /* ============================================================================
  * Main View Renderer
@@ -3798,7 +3663,10 @@ function renderPane(): void {
       drawRuntimeProgress()
       break
     case 'Mods':
-      pane.innerHTML = renderMods()
+      pane.innerHTML = modsPage.render()
+      break
+    case 'Trophies':
+      pane.innerHTML = trophiesPage.render()
       break
     case 'Console':
       pane.innerHTML = renderConsole()
@@ -3942,11 +3810,8 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       runtimesChecked = false
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
-      modList = undefined
-      modsError = undefined
-      modReplace = undefined
-      modsRequest++
-      if (tab === 'Mods') void refreshMods()
+      modsPage.reset()
+      trophiesPage.reset()
       scheduleAutoImportShaders('larpExe changed')
     }
     if (tab === 'Settings') drawSettingsTabContent()
@@ -4187,7 +4052,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   const label = key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const on = field?.words ? value === field.words[1] : value
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : key === 'cpuProfile' && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
   if (key === 'engine') {
@@ -4196,6 +4061,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
       scheduleAutoImportShaders('engine switched to native')
     }
   }
+  if (key.startsWith('troph') && tab === 'Trophies') trophiesPage.changed(key)
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {
@@ -4444,6 +4310,7 @@ let vodkaOptionsInit = false
 let vodkaImporting = false
 let vodkaReport: VodkaImportReport | null = null
 let vodkaError: string | null = null
+// Previous-install imports from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
 let tequilaPreview: TequilaInstallPreview | null = null
 let tequilaCustomDir: string | null = null
 let tequilaOptions: TequilaImportOptions = {
@@ -4454,20 +4321,21 @@ let tequilaOptions: TequilaImportOptions = {
   launcherOptions: true,
   shaders: true,
 }
-let tequilaOptionsInit = false
+let tequilaScan = 0
 let tequilaImporting = false
 let tequilaReport: TequilaImportReport | null = null
 let tequilaError: string | null = null
 
 async function refreshTequilaPreview(): Promise<void> {
+  const scan = ++tequilaScan
   try {
     const preview = await invoke<TequilaInstallPreview>('inspect_tequila_install', {
       dataDir: config.paths.dataDir,
       cacheDir: config.paths.cacheDir || null,
       customDir: tequilaCustomDir,
     })
-    tequilaPreview = preview
-    if (!tequilaOptionsInit || tequilaCustomDir !== null) {
+    if (scan !== tequilaScan) return
+    if (tequilaPreview?.sourceDir !== preview.sourceDir) {
       tequilaOptions = {
         saves: !preview.sameDataDir && preview.saveFiles > 0,
         mods: !preview.sameInstallDir && preview.modFiles > 0,
@@ -4476,9 +4344,11 @@ async function refreshTequilaPreview(): Promise<void> {
         launcherOptions: !preview.sameDataDir && preview.hasLauncherConfig,
         shaders: preview.hasCompatibleShaders,
       }
-      tequilaOptionsInit = true
     }
+    tequilaPreview = preview
   } catch (error) {
+    if (scan !== tequilaScan) return
+    tequilaPreview = null
     tequilaError = String(error)
   }
 }
@@ -4769,7 +4639,7 @@ function renderTequilaMigration(): string {
 
   const statusPill = !p
     ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanning…</span></span>`
-    : p.sameDataDir && p.sameInstallDir
+    : p.sameDataDir && p.sameInstallDir && !shadersAvail
       ? `<span class="readiness-pill"><span class="dot warn"></span><span>Same installation</span></span>`
       : p.found
         ? `<span class="readiness-pill"><span class="dot ok"></span><span>${p.autoDetected ? 'TEQUILA detected' : 'Folder ready'}</span></span>`
@@ -4781,7 +4651,7 @@ function renderTequilaMigration(): string {
 
   const bodyHtml = !p
     ? `<div class="empty-state">Looking for a previous TEQUILA profile…</div>`
-    : p.sameDataDir && p.sameInstallDir
+    : p.sameDataDir && p.sameInstallDir && !shadersAvail
       ? `<div class="empty-state">The selected folder is already this TEQUILA installation. Pick your older TEQUILA folder instead.</div>`
       : !p.found
         ? `<div class="empty-state">No previous TEQUILA data found at <code>${esc(p.sourceDir || 'default profile')}</code>. Use <strong>Pick TEQUILA folder</strong> to select your older TEQUILA folder manually.</div>`
@@ -5051,10 +4921,8 @@ function selectTab(next: Tab, focus = false): void {
       if (setupChecks.length) whenIdle('setup', () => void refreshSetup())
       else void refreshSetup()
     }
-    if (tab === 'Mods') {
-      modReplace = undefined
-      void refreshMods()
-    }
+    if (tab === 'Mods') modsPage.opened()
+    if (tab === 'Trophies') trophiesPage.opened()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -5064,31 +4932,11 @@ function selectTab(next: Tab, focus = false): void {
  * ============================================================================ */
 
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
+  if (await modsPage.action(name)) return
+  if (await trophiesPage.action(name)) return
   switch (name) {
     case 'dismiss-notice':
       setNotice()
-      break
-    case 'mods-add':
-      await pickMod()
-      break
-    case 'mods-replace':
-      if (modReplace) await addMod(modReplace, true)
-      break
-    case 'mods-replace-cancel':
-      modReplace = undefined
-      renderPane()
-      break
-    case 'mods-folder':
-      await invoke('open_mods_folder', { config })
-      break
-    case 'mods-refresh':
-      await refreshMods()
-      break
-    case 'mods-all-off':
-      await changeMods('set_mods_off', { off: true })
-      break
-    case 'mods-all-on':
-      await changeMods('set_mods_off', { off: false })
       break
     case 'notice-open-setup':
       selectTab('Setup')
@@ -5417,6 +5265,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       const chosen = await open({ title: 'Select your previous TEQUILA folder (install folder or %APPDATA%\\app.tequila.launcher)', directory: true, multiple: false })
       if (typeof chosen === 'string') {
         tequilaCustomDir = chosen
+        tequilaPreview = null
+        renderPane()
         tequilaError = null
         tequilaReport = null
         await refreshTequilaPreview()
@@ -5438,7 +5288,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         })
         config = report.config
         tequilaReport = report
-        await Promise.all([refreshSettings(), refreshBindings(), refreshReady(), refreshMods()])
+        modsPage.reset()
+        trophiesPage.reset()
+        await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
         updateChrome()
         setNotice(
           `Imported from previous TEQUILA (${report.filesCopied} file${report.filesCopied === 1 ? '' : 's'}). Backup saved in ${report.backupPath}.`,
@@ -5734,14 +5586,10 @@ function wireEvents(): void {
         if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
-      } else if (button.dataset.modMove) {
-        const position = Number(button.dataset.modPosition)
-        await changeMods('move_mod', { name: button.dataset.modMove, position })
-      } else if (button.dataset.modRemove) {
-        const name = button.dataset.modRemove
-        if (await changeMods('remove_mod', { name })) {
-          setNotice(`Removed ${name}. The file was moved to mods\\removed.`)
-        }
+      } else if (button.dataset.trophyFilter) {
+        trophiesPage.click(button)
+      } else if (button.dataset.modMove || button.dataset.modRemove) {
+        await modsPage.click(button)
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {
@@ -5800,8 +5648,7 @@ function wireEvents(): void {
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.modToggle) {
-      const enabled = (target as HTMLInputElement).checked
-      void changeMods('set_mod_enabled', { name: target.dataset.modToggle, enabled })
+      modsPage.change(target)
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
@@ -6321,6 +6168,12 @@ async function detectHardware(): Promise<void> {
 async function main(): Promise<void> {
   document.documentElement.dataset.gameRunning = 'false'
   watchDom()
+  // The rings around what has the focus: only for who uses the Tab key (tequila-ui.css).
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Tab') document.documentElement.dataset.tabbing = ''
+  }, true)
+  document.addEventListener('pointerdown', () => delete document.documentElement.dataset.tabbing, true)
+  initPicker()
   await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
   watchHeader()

@@ -113,10 +113,10 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
         if !rr::on() {
             return Err("it needs Ray Reconstruction, which is not switched on or not to be had".to_owned());
         }
-        let room = super::card::memory_used().map_or(0, |[_, room]| room);
+        let room = super::card::memory_used().map_or(0, |[_, budget]| budget);
         if !rr::enough_card_for_raw(room, rr::forced()) {
             return Err(format!(
-                "this card has {} MiB of memory, where Ray Reconstruction steps aside under frame generation or memory pressure, leaving Max Ray Tracing without a denoiser (LARP_RR_FORCE=1 overrides)",
+                "the {} MiB budget can force Ray Reconstruction to step aside, leaving raw rays undenoised (LARP_RR_FORCE=1 overrides)",
                 room >> 20
             ));
         }

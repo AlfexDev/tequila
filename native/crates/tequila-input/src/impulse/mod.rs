@@ -6,12 +6,13 @@
 //! - right: wheelspin, sliding sideways, a pulse at each upshift (guessed from the speed), the shake of a damaged engine;
 //! - both: a short pulse on impacts and landings.
 //!
-//! The four motors go out through Windows.Gaming.Input every 12 ms while exactly one Xbox pad is there; otherwise the grips stay with whoever
+//! The four motors go out through Windows.Gaming.Input at most every 20 ms while exactly one Xbox pad is there; otherwise the grips stay with whoever
 //! reads the pads ([`crate::pads`]). Bluetooth pads may not show Windows their trigger motors. What the vehicle does is read by the program
 //! around us, on the game's script thread ([`vehicle`]).
 //!
 //! `LARP_IMPULSE_TRIGGERS=0`: off. `LARP_IMPULSE_WHEELS=0`: slip guessed from the body's speed. `LARP_IMPULSE_GAIN` (0 to 2, 1): how strong.
 //! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over.
+//! Xbox impulse trigger tuning and vibration scheduling adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -195,9 +196,15 @@ fn output() {
             match (&pad, &found) {
                 (None, Some(_)) => {
                     // Stop any held SDL3/XInput rumble so its resend loop never fights WGI.
+                    DRIVING.store(true, Ordering::Release);
                     pads::clear_host_rumble(0);
                     last_sent = None;
                     tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input)");
+                }
+                (Some(old), Some(new)) if old != new => {
+                    let _ = old.SetVibration(GamepadVibration::default());
+                    pads::clear_host_rumble(0);
+                    last_sent = None;
                 }
                 (Some(old), None) => {
                     let _ = old.SetVibration(GamepadVibration::default());
@@ -209,12 +216,21 @@ fn output() {
             pad = found;
             DRIVING.store(pad.is_some(), Ordering::Release);
         }
-        if let Some(pad) = &pad {
+        if let Some(current) = &pad {
             let next = levels(now_ms());
             let now = Instant::now();
             if should_send(last_sent, next, now) {
-                let _ = pad.SetVibration(next);
-                last_sent = Some((next, now));
+                match current.SetVibration(next) {
+                    Ok(()) => last_sent = Some((next, now)),
+                    Err(why) => {
+                        tracing::warn!(%why, "impulse triggers: vibration failed, returning control to the host");
+                        last_sent = None;
+                        DRIVING.store(false, Ordering::Release);
+                        // Reacquire on the next probe, including a fresh SDL stop.
+                        looked = Some(now);
+                        pad = None;
+                    }
+                }
             }
         }
     }

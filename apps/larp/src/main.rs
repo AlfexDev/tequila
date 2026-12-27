@@ -407,7 +407,11 @@ enum Command {
     /// administrator rights, 3 nothing to do here.
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
-    Nvprofile,
+    Nvprofile {
+        /// Use this user's DXCache folder even when elevation changes LOCALAPPDATA.
+        #[arg(long, value_name = "PATH")]
+        dxcache_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -528,6 +532,8 @@ fn main() -> Result<()> {
             native,
         } => {
             use translate::PrepareMode;
+            // Include the faulting module in the launcher's current-run diagnostics.
+            larp_loader::report_unhandled_crashes();
             if native
                 || (!pipelines
                     && prepare_mode.is_none()
@@ -536,8 +542,6 @@ fn main() -> Result<()> {
             {
                 return native::prepare_shaders(&paths, jobs);
             }
-            // Include the faulting module in the launcher's current-run diagnostics.
-            larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
             translate::prepare_shaders(paths, mode, jobs)
         }
@@ -579,8 +583,8 @@ fn main() -> Result<()> {
             native::pipeline_list(&out, from, game, against.as_deref(), carry)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => {
-            let status = larp_hle::nvprofile::command();
+        Command::Nvprofile { dxcache_dir } => {
+            let status = larp_hle::nvprofile::command_with_dxcache(dxcache_dir);
             larp_core::logging::flush();
             std::process::exit(status)
         }
@@ -624,7 +628,11 @@ mod tests {
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
             let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile), "{name}");
+            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: None }), "{name}");
+            let dir = r"C:\Users\User A\AppData\Local\larp\dxcache";
+            let cli = Cli::try_parse_from(["tequila", name, "--dxcache-dir", dir]).unwrap();
+            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: Some(path) } if path == PathBuf::from(dir)));
+            assert!(Cli::try_parse_from(["tequila", name, "--dxcache-dir"]).is_err());
             let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }
@@ -645,6 +653,9 @@ mod tests {
         let cli = Cli::try_parse_from(["tequila", "prepare-shaders", "C:/game", "--native"]).unwrap();
         assert!(matches!(cli.command, Command::PrepareShaders { native: true, .. }));
         assert!(Cli::try_parse_from(["tequila", "prepare-shaders", "--native", "--pipelines"]).is_err());
+        assert!(Cli::try_parse_from(["tequila", "prepare-shaders", "--native", "--prepare-mode", "balanced"]).is_err());
+        let classic = Cli::try_parse_from(["tequila", "prepare-shaders"]).unwrap();
+        assert!(matches!(classic.command, Command::PrepareShaders { native: false, .. }));
     }
 }
 

@@ -245,7 +245,7 @@ fn lines(p: &Progress, now: Instant) -> (String, String, String) {
     }
     let still = p.changed.map(|c| now.duration_since(c)).filter(|quiet| *quiet >= STILL_AFTER);
     let doing = match (p.pipelines, still) {
-        (None, _) if p.among.1 > 0 && p.step + p.among.1 == p.steps => "Next: building pipelines. You can leave those for later and play.".into(),
+        (None, _) if p.among.1 > 0 && p.step + p.among.1 == p.steps => "Next: building pipelines.".into(),
         (None, _) => String::new(),
         (_, None) => "Making pipelines. A slow one can take seconds.".into(),
         (_, Some(quiet)) => format!("Still working: no new count for {} s. Large pipelines take a while.", quiet.as_secs()),
@@ -798,7 +798,7 @@ mod embed {
         }
     }
 
-    fn write_state(dir: &Path, look: &Look, p: &Progress, now: Instant) {
+    pub(super) fn write_state(dir: &Path, look: &Look, p: &Progress, now: Instant) {
         let (step_line, count_line, doing_line) = lines(p, now);
         let indeterminate = !p.finished && (p.step == 0 || p.total == 0);
         let percent = if indeterminate { 0 } else { p.percent().min(100) };
@@ -848,7 +848,7 @@ mod embed {
             if let Ok(action) = std::fs::read_to_string(dir.join("action.txt")) {
                 let _ = std::fs::remove_file(dir.join("action.txt"));
                 match action.trim() {
-                    "play" => {
+                    "play" if !look.play.is_empty() => {
                         CHOICE.store(1, Ordering::Relaxed);
                         break;
                     }
@@ -973,6 +973,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = after(&[&step_line(1, 2, PIPELINES, (50, 100), Some((40000, 80000)))]);
+        for (look, can_play) in [(&super::super::PREPARING, true), (&super::super::PREPARE_PIPELINES, false), (&super::super::PREPARE_MAKING, false)] {
+            embed::write_state(&dir, look, &p, Instant::now());
+            let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+            assert!(state.contains(&format!("\"canPlayNow\":{can_play}")) && state.contains("\"begins\":false"), "{state}");
+        }
         embed::write_starting(&dir, &super::super::PREPARING);
         let starting = std::fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(starting.contains("\"begins\":true") && starting.contains("\"percent\":100"), "{starting}");

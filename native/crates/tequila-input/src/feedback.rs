@@ -138,8 +138,9 @@ mod tests {
 
     #[test]
     fn scale_tracks_valid_slider_levels_only() {
-        let saved = LEVEL.load(Ordering::Relaxed);
-        LEVEL.store(10, Ordering::Relaxed);
+        if !crate::alone(concat!(module_path!(), "::scale_tracks_valid_slider_levels_only"), &[]) {
+            return;
+        }
         set_strength(4);
         assert!((scale() - 0.4).abs() < 1e-6);
         set_strength(11);
@@ -148,6 +149,5 @@ mod tests {
         assert_eq!(scale(), 0.0);
         set_strength(10);
         assert_eq!(scale(), 1.0);
-        LEVEL.store(saved, Ordering::Relaxed);
     }
 }
