@@ -21,8 +21,8 @@
 //! * **Blending into whole numbers** ([`blend`]).
 //!
 //! What the driver's compiler made of a pipeline is kept on disk ([`super::compiled`]) and given back to it the next time.
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -100,7 +100,7 @@ pub struct Made {
     /// For [`Self::wait`]: whether there is the one or the other. Whoever takes the state away holds this meanwhile.
     done: Mutex<bool>,
     told: Condvar,
-    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
+    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`], [`PRIORITY`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
     asked: AtomicU8,
     /// What its state is made of. None: there will be none.
     recipe: Option<Recipe>,
@@ -155,8 +155,10 @@ pub(super) fn ahead_asked() -> Option<usize> {
 
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
-const NOW: u8 = 2;
-const BEGUN: u8 = 3;
+/// As that, but for something that is drawn with soon: before all that is made ahead, behind what a draw waits for.
+const PRIORITY: u8 = 2;
+const NOW: u8 = 3;
+const BEGUN: u8 = 4;
 
 /// So many states stay at the most, but for those wanted lately. (In the game the driver has 0.3 MB for each. A long trip through all of the map's
 /// kinds of places draws with some 4,500, one place with 1,500.)
@@ -273,9 +275,10 @@ impl Made {
         self.told.notify_all();
     }
 
-    /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
-    fn begin(&self) -> bool {
-        self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok()
+    /// For one thread alone: whether it is to make it now, and how urgently it was asked for up to this moment. (It stands in two queues when it was asked
+    /// for ahead of its time first.)
+    fn begin(&self) -> Option<u8> {
+        self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | PRIORITY | NOW).then_some(BEGUN)).ok()
     }
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
@@ -394,6 +397,9 @@ struct Shared {
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
     /// By their bytes, with the plans over each.
     signatures: Mutex<HashMap<Vec<u8>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
+    /// How many there are of each, for who asks every frame: he waits for nobody who has the card make one.
+    signature_count: AtomicUsize,
+    plan_count: AtomicUsize,
     queues: Mutex<Queues>,
     /// Something is in the queues, or it is over.
     work: Condvar,
@@ -433,6 +439,8 @@ struct Maker {
 #[derive(Default)]
 struct Queues {
     now: VecDeque<Arc<Made>>,
+    /// [`PRIORITY`].
+    soon: VecDeque<Arc<Made>>,
     ahead: VecDeque<Arc<Made>>,
     /// Threads that make something ahead now.
     at_ahead: usize,
@@ -462,6 +470,8 @@ impl Pipelines {
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
+            signature_count: AtomicUsize::new(0),
+            plan_count: AtomicUsize::new(0),
             queues: Mutex::default(),
             work: Condvar::new(),
             asked: AtomicU64::new(0),
@@ -538,6 +548,11 @@ impl Pipelines {
         self.shared.ask(of, quad, AHEAD)
     }
 
+    /// The same for one that a draw will want soon: before the others that are made ahead. (By the same threads: who draws finds one all the same.)
+    pub(super) fn prepare_priority(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        self.shared.ask(of, quad, PRIORITY)
+    }
+
     /// While the game stands still for what is made ahead, one after the other, all threads but one are at that.
     pub(crate) fn hurry(&self, on: bool) {
         self.shared.hurries.store(on, Ordering::Relaxed);
@@ -547,7 +562,6 @@ impl Pipelines {
     pub fn stats(&self) -> Stats {
         let s = &*self.shared;
         let [made, failed, asked, micros, longest] = [&s.made, &s.failed, &s.asked, &s.micros, &s.longest_micros].map(|n| n.load(Ordering::Acquire));
-        let signatures = lock(&s.signatures);
         Stats {
             from_disk: s.from_disk.load(Ordering::Acquire),
             from_disk_milliseconds: s.from_disk_micros.load(Ordering::Acquire) as f64 / 1000.0,
@@ -559,8 +573,8 @@ impl Pipelines {
             longest_milliseconds: longest as f64 / 1000.0,
             gone: s.gone.load(Ordering::Acquire),
             raised: s.raised.load(Ordering::Acquire),
-            signatures: signatures.len(),
-            plans: signatures.values().map(|s| s.1.len()).sum(),
+            signatures: s.signature_count.load(Ordering::Relaxed),
+            plans: s.plan_count.load(Ordering::Relaxed),
         }
     }
 }
@@ -649,7 +663,17 @@ impl Pipelines {
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|&(last, _)| last <= until && (last == 0 || !self.drawn)).collect();
+        let mut idle: Vec<(u32, usize)> = there
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.last.load(Ordering::Relaxed), i))
+            .filter(|&(last, _)| last <= until && (last == 0 || !self.drawn))
+            .collect();
+        // (All of the oldest, in their order: only those have to be sorted.)
+        if idle.len() > over {
+            idle.select_nth_unstable(over);
+            idle.truncate(over);
+        }
         idle.sort_unstable();
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
         went.sort_unstable();
@@ -681,15 +705,15 @@ impl Drop for Pipelines {
         let left: Vec<Arc<Made>> = {
             let mut q = lock(&self.shared.queues);
             q.over = true;
-            let Queues { now, ahead, .. } = &mut *q;
-            now.drain(..).chain(ahead.drain(..)).collect()
+            let Queues { now, soon, ahead, .. } = &mut *q;
+            now.drain(..).chain(soon.drain(..)).chain(ahead.drain(..)).collect()
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
         for made in left {
-            if made.begin() {
+            if made.begin().is_some() {
                 made.finish(Err("given up: the renderer ends".to_owned()));
             }
         }
@@ -732,7 +756,11 @@ impl Shared {
             if made.failed().is_none() {
                 // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
                 let mut q = lock(&self.queues);
-                if urgency == NOW { q.now.push_back(made.clone()) } else { q.ahead.push_back(made.clone()) }
+                match urgency {
+                    NOW => q.now.push_back(made.clone()),
+                    PRIORITY => q.soon.push_back(made.clone()),
+                    _ => q.ahead.push_back(made.clone()),
+                }
                 drop(q);
                 self.work.notify_one();
             }
@@ -762,7 +790,7 @@ impl Shared {
         // SAFETY: a plain question.
         let thread = unsafe { GetCurrentThreadId() };
         lock(&self.makers).push(Maker { of: made.clone(), thread, before: crate::engine::placement::before(), raised: false });
-        self.make_one(made);
+        self.make_one(made, true);
         let mut makers = lock(&self.makers);
         let at = makers.iter().position(|m| m.thread == thread);
         at.is_some_and(|at| makers.swap_remove(at).raised)
@@ -805,13 +833,18 @@ impl Shared {
     /// The one object of a root signature, and of a plan over it.
     fn signature(&self, bytes: Vec<u8>, plan: Plan) -> Result<(ID3D12RootSignature, Arc<Plan>), String> {
         let mut all = lock(&self.signatures);
-        if !all.contains_key(&bytes) {
-            // SAFETY: a root signature D3D12 wrote itself.
-            let made = unsafe { self.device.CreateRootSignature(0, &bytes) }.map_err(|e| format!("the card refuses a root signature: {e}"))?;
-            all.insert(bytes.clone(), (made, Vec::new()));
-        }
-        let (signature, plans) = all.get_mut(&bytes).expect("put in above");
+        let (signature, plans) = match all.entry(bytes) {
+            Entry::Occupied(there) => there.into_mut(),
+            Entry::Vacant(none) => {
+                // SAFETY: a root signature D3D12 wrote itself.
+                let made =
+                    unsafe { self.device.CreateRootSignature(0, none.key()) }.map_err(|e| format!("the card refuses a root signature: {e}"))?;
+                self.signature_count.fetch_add(1, Ordering::Relaxed);
+                none.insert((made, Vec::new()))
+            }
+        };
         let plan = plans.iter().find(|p| ***p == plan).cloned().unwrap_or_else(|| {
+            self.plan_count.fetch_add(1, Ordering::Relaxed);
             plans.push(Arc::new(plan));
             plans[plans.len() - 1].clone()
         });
@@ -848,7 +881,7 @@ impl Shared {
             }
             crate::engine::placement::behind(ahead);
             if !ahead {
-                self.make_one(&made);
+                self.make_one(&made, false);
                 continue;
             }
             if self.make_ahead(&made) {
@@ -873,7 +906,7 @@ impl Shared {
                 return Some((made, false));
             }
             if q.at_ahead < self.most_ahead[usize::from(self.hurries.load(Ordering::Relaxed))]
-                && let Some(made) = q.ahead.pop_front()
+                && let Some(made) = q.soon.pop_front().or_else(|| q.ahead.pop_front())
             {
                 q.at_ahead += 1;
                 return Some((made, true));
@@ -882,9 +915,15 @@ impl Shared {
         }
     }
 
-    fn make_one(&self, made: &Arc<Made>) {
-        let now = made.asked.load(Ordering::Acquire) == NOW;
-        let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
+    /// `ahead`: the calling thread took it from what is made ahead, and has the low rank for that.
+    fn make_one(&self, made: &Arc<Made>, ahead: bool) {
+        let Some(recipe) = made.recipe.as_ref() else { return };
+        let Some(urgency) = made.begin() else { return };
+        let now = urgency == NOW;
+        if ahead && now {
+            // A draw came to want it after it was taken out of the queue and before it was begun: that one did not find it begun, and raised nobody.
+            self.raise(made);
+        }
         self.making.fetch_add(1, Ordering::AcqRel);
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
@@ -1696,14 +1735,37 @@ pub(crate) mod tests {
         pipelines.prepare(&with_mask(9), false);
         assert!(pipelines.busy(), "whoever comes behind all of these waits");
         let order: Vec<(Arc<Made>, bool)> = (0..5).map(|_| pipelines.shared.next().unwrap()).collect();
-        for ((made, was_ahead), (want, ahead_too)) in order.iter().zip([(&wanted, false), (&ahead[2], false), (&ahead[0], true), (&ahead[1], true), (&ahead[2], true)]) {
-            assert!(Arc::ptr_eq(made, want) && *was_ahead == ahead_too);
-            pipelines.shared.make_one(made);
+        for (&(ref made, was_ahead), (want, ahead_too)) in
+            order.iter().zip([(&wanted, false), (&ahead[2], false), (&ahead[0], true), (&ahead[1], true), (&ahead[2], true)])
+        {
+            assert!(Arc::ptr_eq(made, want) && was_ahead == ahead_too);
+            pipelines.shared.make_one(made, was_ahead);
         }
         // Made once though it came twice.
         let stats = pipelines.stats();
         assert_eq!((stats.made, stats.failed, stats.waiting, pipelines.busy()), (4, 0, 0, false));
         assert!(ahead.iter().all(|m| m.state().is_some()) && lock(&pipelines.shared.queues).now.is_empty());
+    }
+
+    #[test]
+    fn a_prediction_yields_to_draws_and_claims_a_promotion_once() {
+        let (Some(device), Some(pack)) = (device(), small_pack("predicted")) else { return };
+        let pipes = Pipelines::new(&device, pack, 0).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let s = &pipes.shared;
+        let a = pipes.prepare(&with_mask(1), false);
+        let b = pipes.prepare(&with_mask(2), false);
+        assert!(Arc::ptr_eq(&b, &pipes.prepare_priority(&with_mask(2), false)));
+        let c = pipes.get(&with_mask(3), false);
+        for (want, background, urgency) in [(&c, false, Some(NOW)), (&b, true, Some(PRIORITY)), (&a, true, Some(AHEAD)), (&b, true, None)] {
+            let (made, ahead) = s.next().unwrap();
+            assert!(Arc::ptr_eq(&made, want));
+            assert_eq!(ahead, background);
+            assert_eq!(made.begin(), urgency);
+            if ahead {
+                lock(&s.queues).at_ahead -= 1;
+            }
+        }
     }
 
     #[test]
@@ -1736,7 +1798,7 @@ pub(crate) mod tests {
         let (rank, thread) = (|| unsafe { GetThreadPriority(GetCurrentThread()) }, unsafe { GetCurrentThreadId() });
         // SAFETY: as above.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }.unwrap();
-        assert!(one.begin() && other.begin());
+        assert!(one.begin().is_some() && other.begin().is_some());
         lock(&s.makers).push(Maker { of: one.clone(), thread, before: 0, raised: false });
         pipelines.prepare(&with_mask(1), false);
         pipelines.get(&with_mask(2), false);
@@ -1748,6 +1810,37 @@ pub(crate) mod tests {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }.unwrap();
         assert!(std::mem::take(&mut *lock(&s.makers))[0].raised);
         [one, other].iter().for_each(|m| m.finish(Err("a test's".into())));
+    }
+
+    #[test]
+    fn promotion_between_dequeue_and_claim_raises_the_ahead_worker_once() {
+        use windows::Win32::System::Threading::GetThreadPriority;
+        let (Some(device), Some(pack)) = (device(), small_pack("promote")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let s = &pipelines.shared;
+        let of = described(V_TRIANGLE, None, depth_alone());
+        let pending = pipelines.prepare(&of, false);
+        let (made, ahead) = s.next().unwrap();
+        assert!(ahead && Arc::ptr_eq(&pending, &made));
+        assert!(Arc::ptr_eq(&pipelines.get(&of, false), &made));
+        // Use a dedicated worker so its priority cannot leak into other tests.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // SAFETY: this worker's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }.unwrap();
+                assert!(s.make_ahead(&made), "worker must reset its placement and rank before the next task");
+                // SAFETY: this worker's own priority.
+                assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, THREAD_PRIORITY_ABOVE_NORMAL.0);
+            });
+        });
+        lock(&s.queues).at_ahead -= 1;
+        assert_eq!(lock(&s.queues).now.len(), 1);
+        let (duplicate, ahead) = s.next().unwrap();
+        assert!(!ahead && Arc::ptr_eq(&duplicate, &made));
+        s.make_one(&duplicate, false);
+        let stats = pipelines.stats();
+        assert_eq!((stats.raised, stats.made, stats.waiting), (1, 1, 0));
+        assert!(made.wait(Duration::ZERO).is_some() && lock(&s.makers).is_empty());
     }
 
     /// Somebody who draws finds a thread, however much is made ahead.
