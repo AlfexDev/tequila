@@ -315,6 +315,7 @@ The engine has one object for that (its "device" for the game's files) and calls
 never asked for.
 
 - **Paths** all go through one function of the engine's. The game knows two drives: `g:` is its folder, `t:` the folder for what it needs for a while.
+  Its folder `storage` (the phone's photos among others) it knows by the real name, which stays as it is on a disk `G:` or `T:` too.
 - **Files** stay open once opened. They are opened for overlapped reads, so any number of threads read one at once, each at its own place.
 - **A packed file** (`RDS5`) is a table and blocks. A word of the table says where a block lies, how it is packed, and which bytes of the
   whole it has: not at all, as zlib, or as a texture packed the console's own way, by format. A packed block can only be had whole, and

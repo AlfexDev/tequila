@@ -30,6 +30,25 @@ pub(in crate::system) fn open_at(path: &Path) -> &'static GameFile {
     Box::leak(Box::new(GameFile::new(File::open(&there, &name).unwrap()).unwrap()))
 }
 
+/// A player's data on a disk with the letter of a drive of the game's: the phone's photos were looked for in the game's folder.
+#[test]
+fn what_the_game_keeps_is_found_on_a_disk_named_like_its_own_drives() {
+    let drives = [Drive::new(b'g', Path::new(r"C:\a game")), Drive::new(b't', Path::new(r"D:\while"))];
+    for letter in ["G", "T"] {
+        let kept = told(Path::new(&format!(r"{letter}:\Program Files/tequila\data\7952987A\storage\")));
+        let real = |path: &str| String::from_utf16(&real(&drives, &kept, &spelled(path))).unwrap();
+        let photo = format!(r"{letter}:\Program Files\tequila\data\7952987A\storage\GA411_1");
+        assert_eq!(real(&photo), photo);
+        assert_eq!(real(&photo.replace('\\', "/")), photo);
+        assert_eq!(real(&photo.to_lowercase()), photo.to_lowercase());
+        assert_eq!(real(&format!(r"\\?\{photo}")), format!(r"\\?\{photo}"));
+        // The drives themselves, and a folder that only begins alike, are the game's as ever.
+        assert_eq!(real("g:/common/data.meta"), r"C:\a game\common\data.meta");
+        assert_eq!(real("t:/x.tmp"), r"D:\while\x.tmp");
+        assert!(!real(&photo.replace("storage", "storages")).starts_with(letter));
+    }
+}
+
 /// The threads that read, for all tests.
 pub(in crate::system) fn threads() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -96,7 +115,7 @@ pub(in crate::system) fn packed(blocks: &[(u64, Vec<u8>)]) -> Vec<u8> {
 #[test]
 fn a_path_goes_to_its_drive() {
     let drives = [Drive::new(b'g', Path::new(r"C:\a game")), Drive::new(b't', Path::new(r"D:\while\"))];
-    let real = |path: &str| String::from_utf16(&real(&drives, &spelled(path))).unwrap();
+    let real = |path: &str| String::from_utf16(&real(&drives, "", &spelled(path))).unwrap();
     assert_eq!(real("g:/common/data.meta"), r"C:\a game\common\data.meta");
     assert_eq!(real(r"G:\one\two"), r"C:\a game\one\two");
     assert_eq!(real("G://settings/"), r"C:\a game\settings\");

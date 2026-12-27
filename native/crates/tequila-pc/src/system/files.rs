@@ -42,6 +42,20 @@ impl Drive {
 /// The game's own (`g`), and the one for what it needs only for a while (`t`).
 static DRIVES: OnceLock<[Drive; 2]> = OnceLock::new();
 
+/// The folder for what the game keeps besides its saves, as [`told`] says it. The game hears of it by its real name, which may begin like a drive of
+/// its own: a player's data can be on a disk `G:`.
+static KEPT: OnceLock<String> = OnceLock::new();
+
+/// A folder in the way paths are compared here.
+fn told(folder: &Path) -> String {
+    folder.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// Whether `path` is the folder `kept`, or in it.
+fn is_in(kept: &str, path: &str) -> bool {
+    !kept.is_empty() && path.to_lowercase().strip_prefix(kept).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
 /// How many words the engine has room for in a path, with its end.
 const ROOM: usize = 256;
 
@@ -52,11 +66,11 @@ fn spelled(path: &str) -> String {
     path.replace('/', "\\")
 }
 
-/// Where that is on this machine.
-fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
+/// Where that is on this machine. What is in the folder `kept` is there already.
+fn real(drives: &[Drive], kept: &str, spelled: &str) -> Vec<u16> {
     let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|start| spelled.strip_prefix(start)).unwrap_or(spelled);
     let drive = match bare.as_bytes() {
-        [letter, b':', ..] => drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase()),
+        [letter, b':', ..] if !is_in(kept, bare) => drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase()),
         _ => None,
     };
     match drive {
@@ -70,6 +84,10 @@ fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
 
 fn drives() -> &'static [Drive] {
     DRIVES.get().map_or(&[], |drives| drives)
+}
+
+fn kept() -> &'static str {
+    KEPT.get().map_or("", |kept| kept)
 }
 
 /// A file that is open for reading at any place, by any number of threads at once.
@@ -419,7 +437,7 @@ unsafe fn path_of(path: *const c_char) -> Option<String> {
 /// The engine wants a path as Windows has it, into its room of [`ROOM`] words.
 extern "system" fn path(out: *mut u16, path: *const c_char) -> *mut u16 {
     // SAFETY: the engine's text.
-    let mut there = unsafe { path_of(path) }.map(|path| real(drives(), &path)).unwrap_or_default();
+    let mut there = unsafe { path_of(path) }.map(|path| real(drives(), kept(), &path)).unwrap_or_default();
     if there.len() >= ROOM {
         said(format_args!("a path is too long for the engine: {}", String::from_utf16_lossy(&there)));
         there.clear();
@@ -461,7 +479,7 @@ macro_rules! of_c {
 
 /// Where a file with this name is, with an end.
 fn there(name: &str) -> Vec<u16> {
-    let there = real(drives(), &spelled(name));
+    let there = real(drives(), kept(), &spelled(name));
     listed(format_args!("{name}, past the engine: {}", String::from_utf16_lossy(&there)));
     there.into_iter().chain([0]).collect()
 }
@@ -501,7 +519,7 @@ extern "C" fn open_stream(name: *const c_char, how: *const c_char) -> Stream {
 extern "system" fn attributes(path: *const c_char) -> u32 {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return INVALID_FILE_ATTRIBUTES };
-    let there: Vec<u16> = real(drives(), &path).into_iter().chain([0]).collect();
+    let there: Vec<u16> = real(drives(), kept(), &path).into_iter().chain([0]).collect();
     // SAFETY: a path with its end.
     unsafe { GetFileAttributesW(there.as_ptr()) }
 }
@@ -510,7 +528,7 @@ extern "system" fn attributes(path: *const c_char) -> u32 {
 fn opened(path: *const c_char) -> *const GameFile {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return std::ptr::null() };
-    let there: Vec<u16> = real(drives(), &path).into_iter().chain([0]).collect();
+    let there: Vec<u16> = real(drives(), kept(), &path).into_iter().chain([0]).collect();
     let file = match File::open(&there, &path) {
         Ok(file) => file,
         // (It asks for many that are not there, by names a part of the game may have.)
@@ -597,7 +615,8 @@ extern "system" fn end() {}
 
 /// # Safety
 /// `base` is where the game's program is mapped, of the build this is for, and nothing of it runs yet.
-pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path) -> Result<(), String> {
+pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path, storage: &Path) -> Result<(), String> {
+    let _ = KEPT.set(told(storage));
     if DRIVES.set([Drive::new(b'g', folder), Drive::new(b't', temporary)]).is_err() {
         return Err("the game's files are installed already".into());
     }
