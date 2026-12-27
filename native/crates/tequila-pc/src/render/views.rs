@@ -185,6 +185,61 @@ impl Heap {
     }
 }
 
+/// The visible destination is contiguous. Gather adjacent plain descriptors
+/// into ranges, then issue one copy for up to this many ranges at once.
+const COPY_RANGES: usize = 64;
+const SMALL_COPY_RANGES: usize = 16;
+
+#[inline]
+fn copy_batches(
+    from: &[u32],
+    mut handle: impl FnMut(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
+    mut emit: impl FnMut(u32, &[D3D12_CPU_DESCRIPTOR_HANDLE], &[u32]),
+) -> (u32, u32) {
+    // Single-range short bindings need one handle and no gather scratch.
+    if let Some((&first, rest)) = from.split_first()
+        && rest.len() < 6
+        && rest.iter().enumerate().all(|(i, &v)| first.checked_add(i as u32 + 1) == Some(v))
+    {
+        let count = from.len() as u32;
+        emit(count, &[handle(first)], &[count]);
+        return (1, 1);
+    }
+    // Keep the small-run scratch small. One source range per slot is
+    // sufficient even when all adjacent descriptors are unrelated.
+    if from.len() <= SMALL_COPY_RANGES {
+        copy_ranges::<SMALL_COPY_RANGES>(from, handle, emit)
+    } else {
+        copy_ranges::<COPY_RANGES>(from, handle, emit)
+    }
+}
+
+#[inline]
+fn copy_ranges<const N: usize>(
+    from: &[u32],
+    mut handle: impl FnMut(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
+    mut emit: impl FnMut(u32, &[D3D12_CPU_DESCRIPTOR_HANDLE], &[u32]),
+) -> (u32, u32) {
+    let mut starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); N];
+    let mut sizes = [0; N];
+    let (mut spans, mut calls) = (0, 0);
+    let mut remaining = from;
+    while !remaining.is_empty() {
+        let (mut n, mut count) = (0, 0);
+        for span in remaining.chunk_by(|a, b| *b == *a + 1).take(N) {
+            starts[n] = handle(span[0]);
+            sizes[n] = span.len() as u32;
+            count += sizes[n];
+            n += 1;
+        }
+        emit(count, &starts[..n], &sizes[..n]);
+        remaining = &remaining[count as usize..];
+        calls += 1;
+        spans += n as u32;
+    }
+    (calls, spans)
+}
+
 // SAFETY: descriptor heaps are free-threaded; writes to one slot at a time are the caller's to order.
 unsafe impl Send for Heap {}
 // SAFETY: as above.
@@ -1663,6 +1718,31 @@ impl Views {
         }
     }
 
+    /// Copy an ordered run, including repeated slots and nulls, into fresh ring space.
+    /// Return the driver calls and the number of source ranges they covered.
+    pub(crate) fn copy_run(&self, mut to: u32, from: &[u32]) -> (u32, u32) {
+        debug_assert!(from.len() <= BLOCK as usize);
+        copy_batches(
+            from,
+            |slot| self.plain.at(slot),
+            |count, starts, sizes| {
+                let dest = self.seen.at(to);
+                // SAFETY: sources are in the plain heap and the single destination
+                // range is in the visible heap. Both sides contain count descriptors.
+                // D3D12 consumes these CPU arrays before returning.
+                unsafe {
+                    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                    if starts.len() == 1 {
+                        self.device.CopyDescriptorsSimple(count, dest, starts[0], kind);
+                    } else {
+                        self.device.CopyDescriptors(1, &dest, Some(&count), starts.len() as u32, starts.as_ptr(), Some(sizes.as_ptr()), kind);
+                    }
+                }
+                to += count;
+            },
+        )
+    }
+
     /// Copies views into a row of the ring that programs see.
     #[inline]
     pub(crate) fn copy(&self, to: u32, from: u32, count: u32) {
@@ -1938,6 +2018,39 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    #[test]
+    fn descriptor_batches_preserve_order_and_cover_each_destination_once() {
+        let replay = |slots: &[u32]| {
+            let mut got = Vec::new();
+            let mut batches = 0;
+            let (calls, spans) = copy_batches(
+                slots,
+                |slot| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 17 + 32 * slot as usize },
+                |count, starts, sizes| {
+                    assert!((1..=COPY_RANGES).contains(&starts.len()));
+                    assert_eq!(starts.len(), sizes.len());
+                    assert_eq!(count, sizes.iter().sum::<u32>());
+                    batches += 1;
+                    for (start, &size) in starts.iter().zip(sizes) {
+                        let first = ((start.ptr - 17) / 32) as u32;
+                        got.extend(first..first + size);
+                    }
+                },
+            );
+            let expected = usize::from(!slots.is_empty()) + slots.windows(2).filter(|pair| pair[1] != pair[0] + 1).count();
+            assert_eq!(got, slots);
+            assert_eq!(spans as usize, expected);
+            assert_eq!(calls, batches);
+            assert_eq!(calls as usize, expected.div_ceil(COPY_RANGES));
+        };
+        replay(&[NULL, NULL, 4, 5, 6, 1, 0, 1, RING, RING + 1, NULL]);
+        for len in 0..=BLOCK {
+            replay(&(0..len).collect::<Vec<_>>());
+            replay(&vec![NULL; len as usize]);
+            replay(&(0..len).map(|i| (i / 3 * 23 + i % 3) % TITLE).collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {
