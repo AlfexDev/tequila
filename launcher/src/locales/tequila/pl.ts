@@ -492,4 +492,5 @@ export default {
   "Bottom": "U dołu",
   "Bottom right": "U dołu po prawej",
   "Customize": "Dostosuj",
+  "Another MFG-Unlocker version is installed. Update installs v1.8.2.": "Zainstalowana jest inna wersja MFG-Unlocker. Aktualizacja zainstaluje v1.8.2.",
 } satisfies Record<string, string>

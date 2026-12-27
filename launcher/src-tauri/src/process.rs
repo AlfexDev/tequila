@@ -369,46 +369,86 @@ pub fn mfg_status(config: &Config) -> MfgStatus {
     MfgStatus { found: path.is_some(), path, streamline: streamline_dir(&root, game_dir).is_some() }
 }
 
-/// The MFG Unlocker's overlay settings, beside the working directory.
+/// The MFG Unlocker's settings.
 const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
 
-/// `text` (an `RTX40MFG-UI.ini`) with `[Overlay] FirstLaunchMenuShown=1`, so
-/// the unlocker does not open its menu over the game on the first start, or
-/// `None` when it already says so. Users still open it with its hotkey.
-fn mfg_menu_marked_seen(text: &str) -> Option<String> {
+/// What they say from our side, and whether that goes over what a player chose: its menu does not open over the game on
+/// the first start (its key still opens it), and its guesses at depth and motion for games without DLSS stay out of a
+/// game that hands DLSS the real ones.
+const MFG_UI_WANTED: &[(&str, &str, &str, bool)] =
+    &[("Overlay", "FirstLaunchMenuShown", "1", true), ("SceneFeed", "Enabled", "0", false)];
+
+/// Where the unlocker reads them for a program in `dir`. Since 1.8 it keeps them in a folder of its own, and takes in at
+/// its next start what lies beside the program, where earlier versions read them: right for both until there is a folder.
+fn mfg_ui_ini(dir: &Path) -> PathBuf {
+    let own = dir.join("MFG-Unlocker").join(MFG_UI_INI);
+    if own.is_file() { own } else { dir.join(MFG_UI_INI) }
+}
+
+/// `text` (an `RTX40MFG-UI.ini`) with [`MFG_UI_WANTED`], or `None` when it already says so.
+fn mfg_ui_settled(text: &str) -> Option<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let mut section = String::new();
-    let mut overlay_end = None;
-    for (i, line) in lines.iter_mut().enumerate() {
-        let trimmed = line.trim();
+    let mut changed = false;
+    for &(section, key, value, always) in MFG_UI_WANTED {
+        changed |= ini_set(&mut lines, section, key, value, always);
+    }
+    changed.then(|| lines.join("\r\n") + "\r\n")
+}
+
+/// Whether `lines` had to change for `key=value` in `[section]`; without `always` another value stays.
+fn ini_set(lines: &mut Vec<String>, section: &str, key: &str, value: &str, always: bool) -> bool {
+    let head = format!("[{section}]");
+    let line = format!("{key}={value}");
+    let (mut inside, mut end) = (false, None);
+    for (i, old) in lines.iter_mut().enumerate() {
+        let trimmed = old.trim();
         if trimmed.starts_with('[') {
-            section = trimmed.to_ascii_lowercase();
+            inside = trimmed.eq_ignore_ascii_case(&head);
+            if inside {
+                end = Some(i + 1);
+            }
             continue;
         }
-        if section == "[overlay]" {
-            overlay_end = Some(i + 1);
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown") {
-                    if value.trim() == "1" {
-                        return None;
-                    }
-                    *line = "FirstLaunchMenuShown=1".to_owned();
-                    return Some(lines.join("\r\n") + "\r\n");
-                }
+        if inside && !trimmed.is_empty() {
+            end = Some(i + 1);
+        }
+        if inside
+            && let Some((name, now)) = trimmed.split_once('=')
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            if !always || now.trim() == value {
+                return false;
             }
+            *old = line;
+            return true;
         }
     }
-    match overlay_end.or_else(|| lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[overlay]")).map(|i| i + 1)) {
-        Some(at) => lines.insert(at, "FirstLaunchMenuShown=1".to_owned()),
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push("[Overlay]".to_owned());
-            lines.push("FirstLaunchMenuShown=1".to_owned());
-        }
+    if let Some(at) = end {
+        lines.insert(at, line);
+        return true;
     }
-    Some(lines.join("\r\n") + "\r\n")
+    if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+        lines.push(String::new());
+    }
+    lines.extend([head, line]);
+    true
+}
+
+/// Settles the unlocker's settings for the program that will load it: `tequila.exe`, or the native version's own, which
+/// lies in the folder `native`.
+fn settle_mfg_ui(dir: &Path) {
+    let ini = mfg_ui_ini(dir);
+    // (One that is there and cannot be read as text stays as it is.)
+    let text = match fs::read_to_string(&ini) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return eprintln!("could not read {}: {error}", ini.display()),
+    };
+    if let Some(settled) = mfg_ui_settled(&text)
+        && let Err(error) = fs::write(&ini, settled)
+    {
+        eprintln!("could not write {}: {error}", ini.display());
+    }
 }
 
 fn overlay_theme_env(theme: &config::Theme) -> String {
@@ -674,13 +714,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             Ok(Some(mfg)) => {
                 child.env("LARP_MFG_UNLOCKER", mfg);
                 if kind == Kind::Play {
-                    // TEQUILA already configures the unlocker: keep its first-launch menu closed.
-                    let ini = root.join(MFG_UI_INI);
-                    let text = fs::read_to_string(&ini).unwrap_or_default();
-                    if let Some(seen) = mfg_menu_marked_seen(&text) {
-                        if let Err(error) = fs::write(&ini, seen) {
-                            eprintln!("could not write {}: {error}", ini.display());
-                        }
+                    settle_mfg_ui(root);
+                    if let Some(folder) = native::folder(&paths.larp_exe).filter(|f| native::chosen(config) && f.is_dir()) {
+                        settle_mfg_ui(&folder);
                     }
                 }
             }
@@ -2321,21 +2357,40 @@ mod tests {
     }
 
     #[test]
-    fn mfg_first_launch_menu_is_marked_seen() {
-        assert_eq!(mfg_menu_marked_seen("").unwrap(), "[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
+    fn the_mfg_unlocker_starts_quiet_and_keeps_what_the_player_set() {
+        let ours = "[Overlay]\r\nFirstLaunchMenuShown=1\r\n\r\n[SceneFeed]\r\nEnabled=0\r\n";
+        assert_eq!(mfg_ui_settled("").unwrap(), ours);
+        assert_eq!(mfg_ui_settled(ours), None);
         assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\nLayoutScale=1.5\n[Diagnostics]\nLogging=0\n").unwrap(),
-            "[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n[Diagnostics]\r\nLogging=0\r\n"
+            mfg_ui_settled("[Overlay]\nLayoutScale=1.5\n\n[Diagnostics]\nLogging=0\n").unwrap(),
+            "[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n\r\n[Diagnostics]\r\nLogging=0\r\n\r\n[SceneFeed]\r\nEnabled=0\r\n"
         );
+        // The menu's mark is ours to set; the feed stays on for who turned it on.
         assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\r\nFirstLaunchMenuShown=0\r\n").unwrap(),
-            "[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+            mfg_ui_settled("[overlay]\r\nFirstLaunchMenuShown = 0\r\n[scenefeed]\r\nenabled=1\r\n").unwrap(),
+            "[overlay]\r\nFirstLaunchMenuShown=1\r\n[scenefeed]\r\nenabled=1\r\n"
         );
-        assert_eq!(mfg_menu_marked_seen("[overlay]\nFirstLaunchMenuShown = 1\n"), None);
+        // Only its own section counts.
         assert_eq!(
-            mfg_menu_marked_seen("[Diagnostics]\nLogging=0").unwrap(),
-            "[Diagnostics]\r\nLogging=0\r\n\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+            mfg_ui_settled("[Keybinds]\nEnabled=1\n[Overlay]\nFirstLaunchMenuShown=1\n[SceneFeed]\nDlss=1\n").unwrap(),
+            "[Keybinds]\r\nEnabled=1\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n[SceneFeed]\r\nDlss=1\r\nEnabled=0\r\n"
         );
+    }
+
+    #[test]
+    fn the_mfg_unlockers_settings_are_written_where_it_reads_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        settle_mfg_ui(dir);
+        assert!(dir.join(MFG_UI_INI).is_file(), "beside the program, until the unlocker has a folder");
+        fs::remove_file(dir.join(MFG_UI_INI)).unwrap();
+        let own = dir.join("MFG-Unlocker");
+        fs::create_dir(&own).unwrap();
+        fs::write(own.join(MFG_UI_INI), "[Overlay]\r\nFirstLaunchMenuShown=1\r\nLayoutScale=1.25\r\n").unwrap();
+        settle_mfg_ui(dir);
+        let text = fs::read_to_string(own.join(MFG_UI_INI)).unwrap();
+        assert!(text.contains("LayoutScale=1.25") && text.contains("[SceneFeed]\r\nEnabled=0"), "{text}");
+        assert!(!dir.join(MFG_UI_INI).exists());
     }
 
     #[test]

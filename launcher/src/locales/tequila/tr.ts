@@ -492,4 +492,5 @@ export default {
   "Bottom": "Alt",
   "Bottom right": "Sağ alt",
   "Customize": "Özelleştir",
+  "Another MFG-Unlocker version is installed. Update installs v1.8.2.": "Başka bir MFG-Unlocker sürümü kurulu. Güncelleme v1.8.2 sürümünü kurar.",
 } satisfies Record<string, string>

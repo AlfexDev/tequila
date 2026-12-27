@@ -1110,7 +1110,7 @@ export default {
   "0 keeps tattoos and decals at full resolution. Each step halves the resolution, down to 1/8 at 3. Restart the game to apply.": "عند اختيار 0، تظهر الوشوم والملصقات بدقتها الكاملة. كل خطوة تخفّض الدقة إلى النصف حتى تصل إلى الثمن عند 3. أعد تشغيل اللعبة لتطبيق التغيير.",
   "MB4": "MB4",
   "MB5": "MB5",
-  "MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.": "تم التحقق من MFG-Unlocker v1.7.3. يتيح توليد الإطارات الأصلي بتقنية DLSS ‏(2×–4×) على بطاقات RTX 20/30/40.",
+  "MFG-Unlocker v1.8.2 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.": "تم التحقق من MFG-Unlocker v1.8.2. يتيح توليد الإطارات الأصلي بتقنية DLSS ‏(2×–4×) على بطاقات RTX 20/30/40.",
   "MMB": "MMB",
   "Magenta": "أرجواني",
   "Map multisampling": "تعدد العينات للخريطة",

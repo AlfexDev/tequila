@@ -1763,7 +1763,7 @@ export default {
   "Limits how much video memory the game can use.": "ゲームが使用できるビデオメモリの量を制限します。",
   "Live game stats": "ゲームのリアルタイム統計",
   "Looking for LarpCity saves…": "LarpCity のセーブデータを探しています…",
-  "MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.": "MFG-Unlocker v1.7.3 を検証済み — RTX 20/30/40 でネイティブの DLSS フレーム生成 (2×～4×) をアンロックします。",
+  "MFG-Unlocker v1.8.2 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.": "MFG-Unlocker v1.8.2 を検証済み — RTX 20/30/40 でネイティブの DLSS フレーム生成 (2×～4×) をアンロックします。",
   "Memory for loading textures and objects.": "テクスチャと物体の読み込みに使うメモリ。",
   "Missing runtimes: {0}": "不足しているランタイム: {0}",
   "NVIDIA Shader Profile finished": "NVIDIA シェーダープロファイルが完了しました",
