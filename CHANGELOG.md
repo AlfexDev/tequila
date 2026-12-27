@@ -1,8 +1,31 @@
 # Changelog — Tequila
 
-## v0.7.3-marc.4 (2026-12-27) — in progress
+## v0.7.3-marc.4 (2026-12-27) — Shorter freezes on 6-core processors, a working phone gallery, and no more green films
 
-Not released yet: the notes are written at the release.
+> Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
+
+**Coming from marc.1, marc.2 or marc.3?** Turn on **Include Marc Fork Updates** to get this build in the launcher. **From marc.6 or older,** download it by hand: your launcher offers the official 0.7.2 instead.
+
+**How it was tested:** by our automated tests, not in the game. If something is better or worse for you, press **Report a problem** and paste the `.zip` in chat.
+
+### Performance (Native)
+- **Shorter freezes when the processor is busy,** most of all with 6 cores or fewer. The threads that bring textures to the graphics card could be kept waiting by the game's own threads, for up to a tenth of a second in our test. They now go first. This does not remove every freeze.
+
+### Fixed (Native)
+- **The phone's gallery and camera work with the data folder on a drive `G:` or `T:`** (#140). Before, the game said it was not saved properly and the phone froze.
+- **No green picture at the start with Skip intro on.** It is black now.
+- **TVs that are on where you load your save play their programme with Skip intro on.** Before, they could stay green.
+- **Left click shoots with the jf-pc-native-controls mod** and no controller plugged in. The game never took the mod's controls for a controller of the player's. Not confirmed in the game yet.
+
+### Launcher
+- **MFG-Unlocker 1.8.2.** If you use it, press **Update** on the Play page or in Runtimes; until then you keep the version you have. 3x and 4x were not tested.
+
+### Known problems
+- **Blurry shadows** with Soft Shadows on Medium or higher, more so with DLSS. Low is crisp, but takes away the god rays and much of the fog.
+- **Cards with 8 GB** can fill up after a while of play, which can make the game stutter.
+- **Longer freezes of half a second or more,** where the graphics card stops for a moment: the cause is not known yet.
+- **Shadows flicker with DLSS** inside some stores. DLAA is said to avoid it.
+- **Bright squares on dark ground** or in reflections (#71): the cause is not known yet.
 
 ## v0.7.3-marc.3 (2026-12-27) — Fewer freezes, less work per frame, and better support for mods
 
