@@ -1139,6 +1139,7 @@ impl Files {
 
     /// Sends textures to the card and shows them when they are there, until the process ends.
     pub(crate) fn work(&self) {
+        crate::engine::placement::waited_for();
         let mut worker = Worker::default();
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {
@@ -1198,6 +1199,7 @@ impl Files {
 
     /// Lays loaded textures and those in the title's memory out, and looks after the latter, until the process ends.
     pub(crate) fn work_loads(&self) {
+        crate::engine::placement::waited_for();
         loop {
             let load = {
                 let mut all = lock(&self.loads.0);
