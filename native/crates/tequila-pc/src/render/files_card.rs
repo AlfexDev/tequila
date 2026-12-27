@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -22,6 +22,7 @@ use windows::core::Interface;
 
 use super::card;
 use super::decode::{self, family, members, pc_format, typeless};
+use super::fast::Map;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit;
 use super::slow::{self, On};
@@ -64,6 +65,51 @@ const TIDY: Duration = Duration::from_millis(250);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Reuse only the device's answer to the allocation query. Each texture still
+// gets a fresh placement and resource. Compare the entire descriptor on hits,
+// even the fields that are constant in Tex::new. No driver call under a lock.
+const SIZE_LIMIT: usize = 2048;
+type SizeKey = (i32, u64, u32, u16, u16, i32, bool);
+
+#[derive(Default)]
+struct Sizes {
+    entries: RwLock<Map<SizeKey, (D3D12_RESOURCE_DESC1, usize, u64)>>,
+    hits: AtomicU64,
+}
+
+impl Sizes {
+    fn query(
+        &self,
+        d: D3D12_RESOURCE_DESC1,
+        try_small: bool,
+        ask: impl Fn(&D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_ALLOCATION_INFO,
+    ) -> (usize, u64, D3D12_RESOURCE_DESC1) {
+        let key = (d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, try_small);
+        if let Ok(entries) = self.entries.try_read()
+            && let Some(&(original, kind, bytes)) = entries.get(&key)
+            && original == d
+        {
+            self.hits.fetch_add(1, Relaxed);
+            return (kind, bytes, D3D12_RESOURCE_DESC1 { Alignment: if kind == 0 { STEP[0] } else { 0 }, ..d });
+        }
+
+        let small = D3D12_RESOURCE_DESC1 { Alignment: STEP[0], ..d };
+        let regular = D3D12_RESOURCE_DESC1 { Alignment: 0, ..d };
+        let (kind, bytes, desc) = match try_small.then(|| ask(&small)) {
+            Some(info) if info.Alignment == STEP[0] && info.SizeInBytes < HEAP[0] => (0, info.SizeInBytes, small),
+            _ => (1, ask(&regular).SizeInBytes, regular),
+        };
+        if bytes != u64::MAX
+            && bytes != 0
+            && let Ok(mut entries) = self.entries.try_write()
+            && entries.len() < SIZE_LIMIT
+        {
+            entries.insert(key, (d, kind, bytes));
+        }
+        (kind, bytes, desc)
+    }
 }
 
 /// What nobody has of a heap, in stretches that do not touch.
@@ -254,18 +300,14 @@ impl Tex {
 
     fn placed(&self) -> Result<Made, String> {
         let device = &self.card.device;
-        let ask = |alignment: u64| {
-            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
-            // SAFETY: a plain query.
-            (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
-        };
-        let small = (self.finest <= STEP[1]).then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
-        let kind = usize::from(small.is_none());
-        let (info, desc) = small.unwrap_or_else(|| ask(0));
-        if info.SizeInBytes == u64::MAX {
+        let (kind, bytes, desc) = self.card.sizes.query(self.desc, self.finest <= STEP[1], |desc| {
+            // SAFETY: one live description for the duration of the query.
+            unsafe { device.GetResourceAllocationInfo2(0, 1, desc, None) }
+        });
+        if bytes == u64::MAX {
             return Err(format!("{:?}: no texture of a card's", self.desc));
         }
-        let (heap, place) = self.card.take(kind, info.SizeInBytes, &self.me)?;
+        let (heap, place) = self.card.take(kind, bytes, &self.me)?;
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
@@ -418,6 +460,7 @@ pub(super) struct Card {
     sent: Mutex<u64>,
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
+    sizes: Sizes,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
     graves: Mutex<Vec<(ID3D12Resource, Place)>>,
     /// Textures that are to lie elsewhere.
@@ -464,6 +507,7 @@ impl Card {
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
                 heaps: Mutex::default(),
+                sizes: Sizes::default(),
                 graves: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
@@ -786,10 +830,7 @@ impl Card {
         }
         pace.turn(self.frames.load(Relaxed), Instant::now());
         pace.hurried.clone_from(&lock(&self.hurried));
-        let goes = pace.picks(jobs.iter().map(|j| (j.handle, j.kept.is_some(), j.uploads.iter().map(|u| u.bytes).sum::<u64>())));
-        let (go, wait): (Vec<_>, Vec<_>) = jobs.drain(..).zip(goes).partition(|(_, goes)| *goes);
-        jobs.extend(wait.into_iter().map(|(j, _)| j));
-        go.into_iter().map(|(j, _)| j).collect()
+        pace.batch(&mut jobs, |j| (j.handle, j.kept.is_some(), j.uploads.iter().map(|u| u.bytes).sum::<u64>()))
     }
 
     /// A frame begins: it has bytes for finer levels again, and whatever waits for them goes.
@@ -884,7 +925,7 @@ impl Card {
         let room = lock(&self.room).all.len();
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card",
+             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; {} allocation queries reused",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -903,6 +944,7 @@ impl Card {
             n(&c.emptied),
             n(&c.stubborn),
             beside >> 20,
+            n(&self.sizes.hits),
         )
     }
 }
@@ -997,6 +1039,8 @@ struct Pace {
     spent: u64,
     /// Handles nothing is held of ([`Card::hurry`]).
     hurried: Vec<u64>,
+    /// Scratch membership only, cleared for each list. Queue order always comes from jobs.
+    waiting: Map<u64, ()>,
 }
 
 impl Pace {
@@ -1010,21 +1054,50 @@ impl Pace {
     /// Which of the waiting jobs go in one list; of each its handle, whether it makes a texture finer that is shown already, and its bytes. One that
     /// shows a texture for the first time always goes. Of the finer ones as many go as the frame has bytes for, and one at least; the others wait, and
     /// with them what was asked for later for the same handles. What somebody waits for is not held ([`Card::hurry`]).
-    fn picks(&mut self, jobs: impl Iterator<Item = (u64, bool, u64)>) -> Vec<bool> {
-        let (mut waiting, mut list) = (Vec::new(), 0);
-        jobs.map(|(handle, finer, bytes)| {
-            if list >= AT_ONCE || waiting.contains(&handle) {
-                return false;
+    fn batch<T>(&mut self, jobs: &mut VecDeque<T>, describe: impl Fn(&T) -> (u64, bool, u64)) -> Vec<T> {
+        // Keep deferred jobs in their original queue. At the list limit the
+        // untouched tail belongs after them. Avoid partitioning the whole
+        // backlog into temporary vectors while producers wait for this lock.
+        let mut go = Vec::new();
+        self.waiting.clear();
+        let (mut list, mut deferred) = (0, 0);
+        for _ in 0..jobs.len() {
+            if list >= AT_ONCE {
+                jobs.rotate_right(deferred);
+                break;
             }
+            // After exhausting a frame's budget the worker can poll a fully
+            // blocked queue repeatedly. Leave the prefix in place until the
+            // first runnable job, then put it behind the unexamined tail.
+            let at = if go.is_empty() { deferred } else { 0 };
+            let (handle, finer, bytes) = describe(&jobs[at]);
             if finer && bytes > 0 && self.spent > 0 && self.spent + bytes > FINER_A_FRAME && !self.hurried.contains(&handle) {
-                waiting.push(handle);
-                return false;
+                self.waiting.insert(handle, ());
+            } else if !self.waiting.contains_key(&handle) {
+                if at != 0 {
+                    jobs.rotate_left(at);
+                }
+                self.spent += if finer { bytes } else { 0 };
+                list += bytes;
+                go.push(jobs.pop_front().expect("just examined"));
+                continue;
             }
-            self.spent += if finer { bytes } else { 0 };
-            list += bytes;
-            true
-        })
-        .collect()
+            if !go.is_empty() {
+                jobs.rotate_left(1);
+            }
+            deferred += 1;
+        }
+        go
+    }
+
+    #[cfg(test)]
+    fn picks(&mut self, jobs: impl Iterator<Item = (u64, bool, u64)>) -> Vec<bool> {
+        let mut queue: VecDeque<_> = jobs.enumerate().collect();
+        let mut picks = vec![false; queue.len()];
+        for (index, _) in self.batch(&mut queue, |j| j.1) {
+            picks[index] = true;
+        }
+        picks
     }
 }
 
@@ -1188,6 +1261,94 @@ mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn allocation_answers_match_the_device_descriptor_and_alignment_policy() {
+        let sizes = Sizes::default();
+        let d = D3D12_RESOURCE_DESC1 { Width: 32, Height: 32, ..Default::default() };
+        let small = |desc: &D3D12_RESOURCE_DESC1| {
+            assert_eq!(desc.Alignment, STEP[0]);
+            D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: 8192, Alignment: STEP[0] }
+        };
+        let first = sizes.query(d, true, small);
+        assert_eq!((first.0, first.1, first.2.Alignment), (0, 8192, STEP[0]));
+        assert_eq!(sizes.query(d, true, |_| panic!("duplicate query")), first);
+
+        let regular = |desc: &D3D12_RESOURCE_DESC1| {
+            assert_eq!(desc.Alignment, 0);
+            D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: STEP[1], Alignment: STEP[1] }
+        };
+        assert_eq!(sizes.query(d, false, regular), (1, STEP[1], d));
+        let other = D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d };
+        assert_eq!(
+            sizes.query(other, true, |desc| {
+                if desc.Alignment == STEP[0] { D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: STEP[1] } } else { regular(desc) }
+            }),
+            (1, STEP[1], other)
+        );
+        assert_eq!(sizes.query(other, true, |_| panic!("duplicate fallback")), (1, STEP[1], other));
+        assert_eq!(sizes.hits.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn allocation_failures_and_busy_cache_do_not_block_or_poison_later_queries() {
+        let sizes = Sizes::default();
+        let d = D3D12_RESOURCE_DESC1::default();
+        let answer = |bytes| D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: STEP[1] };
+        assert_eq!(sizes.query(d, false, |_| answer(u64::MAX)).1, u64::MAX);
+        let write = sizes.entries.write().unwrap();
+        assert!(write.is_empty());
+        assert_eq!(sizes.query(d, false, |_| answer(STEP[1])).1, STEP[1]);
+        drop(write);
+        for width in 0..=SIZE_LIMIT {
+            sizes.query(D3D12_RESOURCE_DESC1 { Width: width as u64, ..d }, false, |_| answer(STEP[1]));
+        }
+        assert_eq!(sizes.entries.read().unwrap().len(), SIZE_LIMIT);
+        assert_eq!(sizes.hits.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_full_list_leaves_deferred_jobs_before_the_unexamined_tail() {
+        let mut pace = Pace { spent: FINER_A_FRAME, ..Pace::default() };
+        let input = [(1, true, 1), (2, false, 1), (1, false, 1), (3, false, AT_ONCE), (4, false, 1), (1, false, 2)];
+        let mut queue = VecDeque::from(input);
+        let batch = pace.batch(&mut queue, |&j| {
+            assert_ne!(j.0, 4, "must stop scanning at the list limit");
+            j
+        });
+        assert_eq!(batch, [input[1], input[3]]);
+        assert_eq!(queue, VecDeque::from([input[0], input[2], input[4], input[5]]));
+        assert_eq!(pace.batch(&mut queue, |&j| j), [input[4]]);
+        pace.turn(1, Instant::now());
+        assert_eq!(pace.batch(&mut queue, |&j| j), [input[0], input[2], input[5]]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn blocked_backlog_stays_in_place_until_a_handle_is_hurried_or_a_frame_begins() {
+        let mut pace = Pace { spent: FINER_A_FRAME, ..Pace::default() };
+        let mut jobs = VecDeque::with_capacity(600);
+        for h in 0..256 {
+            jobs.push_back((h, true, 1));
+        }
+        // Later jobs for a blocked handle wait even when they cost no budget.
+        for h in (0..256).rev() {
+            jobs.push_back((h, false, 0));
+        }
+        let original = jobs.clone();
+        let front = jobs.as_slices().0.as_ptr();
+        assert!(pace.batch(&mut jobs, |&j| j).is_empty());
+        assert_eq!(jobs.as_slices().0.as_ptr(), front);
+        assert_eq!(jobs, original);
+
+        pace.hurried.push(127);
+        assert_eq!(pace.batch(&mut jobs, |&j| j), [(127, true, 1), (127, false, 0)]);
+        let rest: Vec<_> = original.into_iter().filter(|j| j.0 != 127).collect();
+        assert!(jobs.iter().eq(&rest));
+        pace.turn(1, Instant::now());
+        assert_eq!(pace.batch(&mut jobs, |&j| j), rest);
+        assert!(jobs.is_empty());
+    }
 
     #[test]
     fn stretches_are_dealt_out_the_shortest_first_and_join_again() {
