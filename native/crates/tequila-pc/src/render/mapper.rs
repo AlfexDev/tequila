@@ -313,6 +313,7 @@ impl Mapper {
     /// Goes to the queue with what is asked for, a moment after the first, until the process ends. (Where nobody is in here that happens when lists are
     /// submitted.)
     pub(crate) fn work(&self) {
+        crate::engine::placement::waited_for();
         loop {
             let mut p = self.pending();
             while p.rows.is_empty() && p.copies.is_empty() {

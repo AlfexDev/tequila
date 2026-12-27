@@ -324,6 +324,8 @@ A handle has a row of **changes**: the levels it is to have next. The way of one
    up for something that is not.
 4. The thread `pc-files` makes the texture and sends the copies to a **copy queue** of its own. When that has passed its fence, the slots that show
    the handle are written anew (`Shows::arrived`). No list of the frame waits for it, and no slot shows a texture that is not finished.
+   It, the two threads `pc-loads` and the one that maps memory stand above normal priority: the engine's workers spin while they wait, and where
+   there are more of them than processors, a thread of their rank stands aside for up to 90 ms while a frame waits for it.
 
 Such a texture is written by nobody once it can be seen. It lies in the layout COMMON for good: no barriers.
 

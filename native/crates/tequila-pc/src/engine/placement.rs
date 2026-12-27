@@ -342,6 +342,13 @@ pub(crate) fn in_front() {
     }
 }
 
+/// The calling thread does little, but a frame may wait for it: it goes before the engine's workers. They spin while they wait, and where there are
+/// more of them than processors, whoever has the same rank stands aside until Windows takes one of them off: up to 90 ms.
+pub(crate) fn waited_for() {
+    // SAFETY: the calling thread's own.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
 /// The processors for the threads that decode the sound, of those the renderer's have; `None`: any. (Every one of them where the renderer's are not bound,
 /// as they do less than a tenth of one.)
 fn for_sound(asked: Option<&str>, held: Option<usize>, cores: &[(u8, u64)]) -> Option<usize> {
