@@ -516,7 +516,10 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   here wrote. The one it carries is handed in when it is built (`DARNER_NATIVE_LIST`) and has the hashes of the programs and the states the engine draws
   with, no program. `darner pipeline-list <out> --carry --from <list>` makes it: each pipeline once, sorted, all padding nought. It has 99,168, and all of
   the 83,498 that the engine created in a run here (12-24). In a build without it the game has to have been in its world once; until then only the
-  pipelines of compute are compiled before play. A run lists the shadow maps' pipelines of one map size alone. The
+  pipelines of compute are compiled before play. A run lists the shadow maps' pipelines of one map size alone.
+  (What was met since that list was made is in `apps/larp/src/native/more.pipelines`, and `build.rs` puts it into the list handed in. In six sessions on
+  record with a finished preparation 87 pipelines were compiled in play, and 84 of them were in no list; one picture stood for 2 s. A PC writes what
+  it meets into `cache\pipelines\pc\created.bin`: `--carry` makes a new `more.pipelines` of such files and the old one.) The
   engine multiplies the clamp and slope of their depth bias, four values each, by 1024 / the size, and the command makes the other sizes' pipelines with
   the values and sizes it reads from the player's `game_scarlett_master.exe` (one known build). Measured on 12-23: one run's list of 83,506 became one with
   98,506 of the ready file's 99,168 (`--against <list>` counts them), and 5,000 for maps of 4096 that the ready file does not have.
