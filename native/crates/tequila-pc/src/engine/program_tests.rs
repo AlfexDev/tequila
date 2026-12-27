@@ -153,6 +153,9 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
                 assert_eq!(at(laid.base, rva) != at(own.base, rva), enabled, "{option} at title+{rva:#x}");
             }
         }
+        // (Only if it is asked for.)
+        let put = super::sun_shadow_width::PUT;
+        assert_eq!(at(laid.base, put) != at(own.base, put), std::env::var_os("LARP_SUN_SHADOW_WIDTH").is_some());
         let w = super::places().unwrap().weather.unwrap();
         for f in [w.clear_weather_persist, w.update_dynamic, w.update_overtime, w.weather_clock_load] {
             assert_ne!(at(laid.base, f.rva), at(own.base, f.rva), "the weather at +{:#x}", f.rva);
