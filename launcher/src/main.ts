@@ -371,10 +371,12 @@ function dlssFgStackState(): {
   dlssReady: boolean
   streamlineReady: boolean
   mfgReady: boolean
+  /** The installed file is the one the Runtimes page brings, not an older one from before an update. */
+  mfgCurrent: boolean
   missingIds: string[]
 } {
   if (!runtimesChecked || packages.length === 0) {
-    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, missingIds: [] }
+    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, mfgCurrent: false, missingIds: [] }
   }
   const ok = (id: string) => {
     const p = packages.find(pkg => pkg.id === id)
@@ -383,11 +385,12 @@ function dlssFgStackState(): {
   const dlssReady = ok('dlss')
   const streamlineReady = ok('streamline')
   const mfgReady = ok('mfg')
+  const mfgCurrent = packages.some(pkg => pkg.id === 'mfg' && pkg.status === 'Verified')
   const missingIds: string[] = []
   if (!dlssReady) missingIds.push('dlss')
   if (!streamlineReady) missingIds.push('streamline')
   if (!mfgReady) missingIds.push('mfg')
-  return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
+  return { checked: true, dlssReady, streamlineReady, mfgReady, mfgCurrent, missingIds }
 }
 
 type DimState = { disabled: boolean; offHint?: string }
@@ -1532,6 +1535,11 @@ function renderFirstRunSetup(): string {
     </section>`
 }
 
+function renderMfgUpdateButton(): string {
+  const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess()
+  return `<button type="button" class="btn sm primary" data-runtime="mfg"${disabled ? ' disabled' : ''}>${icons.download}<span>Update</span></button>`
+}
+
 function renderMfgBannerOnPlay(): string {
   if (!isNvidiaGpu()) return ''
   const stack = dlssFgStackState()
@@ -1549,7 +1557,7 @@ function renderMfgBannerOnPlay(): string {
         <div class="mfg-inline-info">
           <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
           <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
+            <strong>MFG-Unlocker${stack.mfgCurrent ? ' v1.8.2' : ''}</strong>
             <span class="mfg-inline-sub">${
               enabled
                 ? usingDlssFg
@@ -1560,6 +1568,7 @@ function renderMfgBannerOnPlay(): string {
           </span>
         </div>
         <div class="mfg-inline-actions">
+          ${stack.mfgCurrent ? '' : renderMfgUpdateButton()}
           ${
             !usingDlssFg
               ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
@@ -1948,8 +1957,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
     if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady) {
-        desc = 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
+      if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
+        desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
+        extraAction = renderMfgUpdateButton()
+      } else if (stack.streamlineReady && stack.mfgReady) {
+        desc = 'MFG-Unlocker v1.8.2 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
       } else {
         desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
         extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
@@ -2160,7 +2172,7 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.8.2</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
         </p>
       </div>
       <div class="callout-actions">

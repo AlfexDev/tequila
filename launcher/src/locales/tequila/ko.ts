@@ -499,4 +499,5 @@ export default {
   "Bottom": "아래",
   "Bottom right": "오른쪽 아래",
   "Customize": "사용자 지정",
+  "Another MFG-Unlocker version is installed. Update installs v1.8.2.": "다른 버전의 MFG-Unlocker가 설치되어 있습니다. 업데이트하면 v1.8.2가 설치됩니다.",
 } satisfies Record<string, string>

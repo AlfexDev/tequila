@@ -499,4 +499,5 @@ export default {
   "Bottom": "下方",
   "Bottom right": "右下",
   "Customize": "自訂",
+  "Another MFG-Unlocker version is installed. Update installs v1.8.2.": "已安裝其他版本的 MFG-Unlocker。更新將安裝 v1.8.2。",
 } satisfies Record<string, string>
