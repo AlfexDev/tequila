@@ -24,7 +24,7 @@
 
 ### Known problems
 - **Longer freezes of half a second or more,** where the graphics card stops for a moment: one player reported them, and the cause is not known yet.
-- **Shadows flicker with DLSS** inside some stores, less so with DLAA: not looked into yet.
+- **Shadows flicker with DLSS** inside some stores. DLAA is said to avoid it. We have not looked into it yet.
 - **Bright squares on dark ground** or in reflections (#71): the cause is not known yet.
 
 ## v0.7.3-marc.2 (2026-12-27) — Ray Reconstruction and Max RT on every card, and a search in Settings
