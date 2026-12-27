@@ -220,6 +220,8 @@ struct Going {
     end: bool,
     /// Lists that go behind the next word ([`Order::Late`]).
     late: Vec<Open>,
+    /// The mappings that this card's queue waits for already, and that the one for the end of a frame does ([`Mapper::before_known`]).
+    mapped: [u64; 2],
 }
 
 /// The end of a frame that ran, or runs, beside the next one.
@@ -628,7 +630,7 @@ impl Submission {
     fn runs_ahead(&self, g: &mut Going, open: Open, list: ID3D12CommandList) {
         self.flush(0, g);
         let card = &self.cards[0];
-        let _ = self.mapper.before(&card.queue);
+        let _ = self.mapper.before_known(&card.queue, &mut g.mapped[0]);
         g.signalled += 1;
         let n = g.signalled;
         super::listing::ran(open.name, 0);
@@ -868,11 +870,12 @@ impl Submission {
         if g.group.is_empty() {
             return;
         }
-        let queue = &self.cards[if which == 0 && g.end { LAST } else { which }].queue;
+        let end = which == 0 && g.end;
+        let queue = &self.cards[if end { LAST } else { which }].queue;
         let began = Instant::now();
         let _held = slow::Held::now();
         // (If that fails the device is gone, and the next call says it.)
-        let _ = self.mapper.before(queue);
+        let _ = self.mapper.before_known(queue, &mut g.mapped[usize::from(end)]);
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);

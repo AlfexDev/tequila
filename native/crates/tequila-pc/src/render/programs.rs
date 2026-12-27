@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::ahead::{Drawn, Wanted, may_fade};
+use super::compiled::Name;
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
@@ -17,6 +18,16 @@ use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+
+/// From this many microseconds on that a draw stood for a pipeline, the next start makes that one before the others.
+const STOOD: u64 = 2_000;
+
+/// Puts the pipelines that draws stood for in front of the others, the longest wait first; the rest keep their order. (The next start makes them in that
+/// order, and may have no room for all.)
+fn prioritize(names: &mut [Name], waits: &Map<Name, u64>) {
+    // (Sorting keeps the order of equals.)
+    names.sort_by_key(|name| std::cmp::Reverse(waits.get(name).copied().unwrap_or(0)));
+}
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -49,6 +60,8 @@ pub(crate) struct Programs {
     wait: Duration,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
+    /// The longest a draw stood for each, since the last such list ([`prioritize`]).
+    stood: Mutex<Map<Name, u64>>,
     pub(crate) counts: Counts,
     failed: Mutex<Vec<String>>,
 }
@@ -95,7 +108,17 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), seconds: Map::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs {
+            pipelines,
+            describe,
+            by_object: RwLock::default(),
+            seconds: Map::default(),
+            wait,
+            drawn: None,
+            stood: Mutex::default(),
+            counts: Counts::default(),
+            failed: Mutex::default(),
+        }
     }
 
     /// Writes down from now on what is drawn with.
@@ -191,7 +214,12 @@ impl Programs {
         if now.is_multiple_of(LATELY)
             && let Some(d) = &self.drawn
         {
-            d.lately(&self.pipelines.wanted_since(now - LATELY));
+            let mut names = self.pipelines.wanted_since(now - LATELY);
+            let stood = std::mem::take(&mut *self.stood.lock().unwrap_or_else(|e| e.into_inner()));
+            if !stood.is_empty() {
+                prioritize(&mut names, &stood);
+            }
+            d.lately(&names);
         }
     }
 
@@ -215,7 +243,7 @@ impl Programs {
                 // What is drawn whole now fades sooner or later: its form for that is there by then, and nobody waits for it. (On a PC with memory enough:
                 // there are two states of it then.)
                 if self.pipelines.most() > KEPT && may_fade(&of) {
-                    let _ = self.pipelines.prepare(&of, true);
+                    let _ = self.pipelines.prepare_priority(&of, true);
                 }
                 self.note(&of, false, &words);
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
@@ -257,8 +285,17 @@ impl Programs {
         self.counts.standing.fetch_add(1, Relaxed);
         let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
         self.counts.standing.fetch_sub(1, Relaxed);
-        self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        let stood = began.elapsed();
+        self.counts.waited_us.fetch_add(stood.as_micros() as u64, Relaxed);
+        slow::spent(On::Programs, stood);
+        if there
+            && stood.as_micros() as u64 >= STOOD
+            && self.drawn.is_some()
+            && let Ok(mut all) = self.stood.try_lock()
+        {
+            let longest = all.entry(super::ahead::name_of(&p.of, quad)).or_default();
+            *longest = (*longest).max(stood.as_micros() as u64);
+        }
         if !there {
             self.counts.late.fetch_add(1, Relaxed);
         }
@@ -325,5 +362,20 @@ impl Programs {
             s.raised,
             super::meshtrim::line(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_draws_stood_for_goes_first_and_the_rest_keep_their_order() {
+        let waits = [(3, 2500), (5, 7200), (6, 8400), (7, 7200)].into_iter().collect();
+        let mut names = [1, 2, 3, 4, 5, 7];
+        prioritize(&mut names, &waits);
+        assert_eq!(names, [5, 7, 3, 1, 2, 4], "the one that is not in the list is not put in");
+        prioritize(&mut names, &Map::default());
+        assert_eq!(names, [5, 7, 3, 1, 2, 4]);
     }
 }
