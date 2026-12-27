@@ -211,7 +211,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'updateFromMarc',
     label: 'Include Marc Fork Updates (Ememas07/tequila)',
-    description: 'Check Marc\'s fork for 0.7.2-marc.x builds in addition to official TEQUILA releases. Official recompdev/tequila releases always take priority.',
+    description: 'Check Marc\'s fork for its marc builds in addition to official TEQUILA releases. Official recompdev/tequila releases always take priority.',
     control: 'toggle',
   },
   {

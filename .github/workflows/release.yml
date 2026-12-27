@@ -268,7 +268,7 @@ jobs:
     needs: [prepare, build-native]
     runs-on: windows-latest
     env:
-      # The list of pipelines the official 0.7.1 carries (83,596), for tequila.exe to have them compiled before play.
+      # The list of pipelines the official 0.7.1 and 0.7.2 carry (83,596), for tequila.exe to have them compiled before play.
       PIPELINES_SHA256: 7EC51EE355F48CF09155FC08D20CC3EFD96481B589F6C39910FA0D0A05DE95DB
     steps:
       - name: Checkout repository

@@ -146,7 +146,7 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
-    /// Check Marc's fork (`Ememas07/tequila`) for `0.7.2-marc.x` builds alongside official releases.
+    /// Check Marc's fork (`Ememas07/tequila`) for its marc builds alongside official releases.
     /// Official `recompdev/tequila` releases always take priority when newer.
     pub update_from_marc: bool,
 }

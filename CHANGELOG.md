@@ -1,5 +1,30 @@
 # Changelog — Tequila
 
+## v0.7.3-marc.1 (2026-12-27) — Everything from the official 0.7.2, plus the fork's own options
+
+> Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
+
+**Coming from marc.6 or older?** Your launcher will offer you the official 0.7.2 and not this build. Download this one by hand. From here on, turn on **Include Marc Fork Updates** to get the next marc builds in the launcher.
+
+**How it was tested:** by our automated tests only. We did not try this build in the game. If something is wrong, press **Report a problem** and paste the `.zip` in chat.
+
+### New: all of the official 0.7.2
+- Trophies, the Mods page, Import from Previous TEQUILA, and its fixes for Native, controllers and Series S. The full list is in the section for v0.7.2 below.
+
+### Only in this fork
+- **Force Ray Reconstruction & Max RT**, in the upscaling settings: turns both on for cards under 10 GB too. There they can use more memory than the card has, which costs FPS. Off by default.
+- **Report a problem:** one click makes an anonymized `.zip` and copies it, ready to paste in chat with `Ctrl+V`.
+- **Input mods** such as TrueKeys and jf-pc-native-controls work in Native, with the cursor locked and released as it should be (#89).
+- **Xbox controller triggers** vibrate a little softer than in the official version (#66).
+- **Cards with 8 GB:** Native keeps less memory in reserve when the card is short of it (#73).
+- **Shaders from an older Tequila folder** are taken over by themselves when they fit (#90).
+- **CPU % in F9** matches the Task Manager (#85).
+- **Without Resizable BAR** (experimental, off by default): `setx LARP_PC_RENDER_SHARED 1` and a restart of the launcher starts Native with a faster way to the card's memory (#100). It was measured in a small benchmark only.
+
+### Known problems
+- **Bright squares on dark ground** or in reflections (#71): the cause is not known yet.
+- **Models with little detail close to the camera** or in reflections: we are looking into it.
+
 ## v0.7.2 (2026-12-26) — Trophies, fixes for the native version, mods and Series S
 
 **Your shaders are kept** when you come from 0.7.1: only the one for fog is made again.
