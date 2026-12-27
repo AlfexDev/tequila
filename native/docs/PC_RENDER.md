@@ -1107,6 +1107,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_SIDES=<name>[+<name>][,<frames>]` | the old and the new way of something take turns within one run, and the log says what a frame gains (`sides.rs`): `overlap`, `depth` |
 | `LARP_PC_RENDER_RUNS_ON=0` | the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_PC_RENDER_WRITTEN_PARTS=0` | of a buffer in the frames' data all bytes go to the card at every unlock, not only those the engine says it wrote (`buffers.rs`) |
+| `LARP_PC_RENDER_REUSE=0` | tables' words and runs of views are put together anew for each draw that needs them, also where the same ones lie in the frame already (`recorder.rs`) |
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
