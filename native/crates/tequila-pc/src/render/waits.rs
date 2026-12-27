@@ -41,7 +41,7 @@ const ACCESSES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 
 const TOGETHER: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x1_0000, 0x8, 0x20 | 0x40, 0x1000];
 
 /// More different waits than this at one place, and it is waited for everything.
-const MOST: usize = 6;
+pub(super) const MOST: usize = 6;
 
 /// The engine's bits, by the stages Direct3D takes them with. A union of stages permits the union of their accesses.
 fn valid(sync: u32, access: u32) -> bool {
@@ -150,7 +150,21 @@ impl Wait {
     /// The two in one, where it asks for no pair of stages that neither does.
     fn with(&self, o: &Wait) -> Option<Wait> {
         if self.sync != o.sync {
-            return None;
+            // A -> B and A -> C are exactly A -> (B | C), likewise
+            // for a shared destination. Never combine both axes: that
+            // would create extra cross-dependencies. Only group explicit
+            // shader stages with identical, specific memory accesses.
+            if self.access != o.access || self.access.contains(&COMMON) {
+                return None;
+            }
+            let axis = usize::from(self.sync[0] == o.sync[0]);
+            let stages = self.sync[axis] | o.sync[axis];
+            if self.sync[1 - axis] != o.sync[1 - axis] || stages & !(VERTEX | PIXEL | COMPUTE) != 0 {
+                return None;
+            }
+            let mut merged = *self;
+            merged.sync[axis] = stages;
+            return Some(merged);
         }
         let either = |i: usize| if self.access[i] == COMMON || o.access[i] == COMMON { COMMON } else { self.access[i] | o.access[i] };
         let w = Wait { sync: self.sync, access: [either(0), either(1)] };
@@ -178,14 +192,21 @@ pub(crate) fn exact() -> bool {
 pub(crate) struct Waits(Vec<Wait>);
 
 impl Waits {
-    pub(crate) fn add(&mut self, w: Wait) {
-        if self.0.iter().any(|o| o.covers(&w)) {
-            return;
+    pub(crate) fn add(&mut self, mut w: Wait) {
+        // A merged row can now share a column with an earlier entry.
+        // Each iteration removes at least one entry, at most MOST total.
+        while !self.0.is_empty() {
+            if self.0.iter().any(|o| o.covers(&w)) {
+                return;
+            }
+            self.0.retain(|o| !w.covers(o));
+            let Some((index, both)) = self.0.iter().enumerate().find_map(|(i, o)| o.with(&w).map(|both| (i, both))) else {
+                break;
+            };
+            self.0.remove(index);
+            w = both;
         }
-        self.0.retain(|o| !w.covers(o));
-        if let Some((o, both)) = self.0.iter_mut().find_map(|o| o.with(&w).map(|both| (o, both))) {
-            *o = both;
-        } else if self.0.len() == MOST {
+        if self.0.len() == MOST {
             self.all();
         } else {
             self.0.push(w);
@@ -250,6 +271,40 @@ mod tests {
             assert_eq!((before.sync[0], before.access[0]), (stage | shader, access | READ));
             let after = Wait::of([COMPUTE, ALL], [WRITTEN, access]).unwrap();
             assert_eq!((after.sync[1], after.access[1]), (ALL, access | READ));
+        }
+    }
+
+    #[test]
+    fn shader_waits_preserve_exact_stage_pairs_for_every_subset() {
+        let stages = [VERTEX, PIXEL, COMPUTE];
+        let pairs = std::array::from_fn::<_, 9, _>(|i| Wait::of([stages[i / 3], stages[i % 3]], [WRITTEN, READ]).unwrap());
+        for mask in 0..512 {
+            let mut waits = Waits::default();
+            for (i, &pair) in pairs.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    waits.add(pair);
+                }
+            }
+            for (i, pair) in pairs.iter().enumerate() {
+                assert_eq!(waits.0.iter().any(|w| w.covers(pair)), mask & (1 << i) != 0, "mask {mask}, pair {i}");
+            }
+            if mask == 511 {
+                let shaders = VERTEX | PIXEL | COMPUTE;
+                assert_eq!(waits.0, [Wait { sync: [shaders; 2], access: [WRITTEN, READ] }]);
+            }
+        }
+    }
+
+    #[test]
+    fn shader_waits_never_mix_different_accesses_or_special_stages() {
+        let original = Wait::of([COMPUTE, PIXEL], [WRITTEN, READ]).unwrap();
+        for other in [
+            Wait::of([COMPUTE, VERTEX], [WRITTEN, WRITTEN]).unwrap(),
+            Wait::of([COMPUTE, INDIRECT], [WRITTEN, NUMBERS]).unwrap(),
+            Wait::of([COMPUTE, ALL], [WRITTEN, READ]).unwrap(),
+            Wait::of([COMPUTE, SHADING], [WRITTEN, READ]).unwrap(),
+        ] {
+            assert_eq!(original.with(&other), None);
         }
     }
 
