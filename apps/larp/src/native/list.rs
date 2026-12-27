@@ -496,10 +496,14 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// (And has those met since the list was made, `more.pipelines`: `build.rs` puts them in.)
     #[test]
     fn the_list_this_build_carries_is_clean() {
+        let more = clean(include_bytes!("more.pipelines")).unwrap();
+        assert!(more.len() > 600);
         if let Some(given) = crate::native::given_list().unwrap() {
-            assert!(!clean(&given).unwrap().is_empty());
+            let given: HashSet<Record> = clean(&given).unwrap().into_iter().collect();
+            assert!(given.len() > more.len() && more.iter().all(|record| given.contains(record)));
         }
     }
 
