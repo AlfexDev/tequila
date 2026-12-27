@@ -361,6 +361,8 @@ pub(super) struct Job {
     pub(super) uploads: Vec<Upload>,
     /// Levels it has in common with an older one: that, and the parts (its, ours).
     pub(super) kept: Option<(Arc<Tex>, Vec<(u32, u32)>)>,
+    /// It goes before all that do not say so, in a list of its own. (Not for a handle that has others as well: those keep their order.)
+    pub(super) ahead: bool,
     /// When its first bytes were there.
     pub(super) since: Instant,
 }
@@ -783,6 +785,11 @@ impl Card {
         let mut jobs = lock(&self.jobs);
         if jobs.is_empty() {
             return Vec::new();
+        }
+        if jobs.iter().any(|j| j.ahead) {
+            let (go, wait) = jobs.drain(..).partition::<Vec<_>, _>(|j| j.ahead);
+            jobs.extend(wait);
+            return go;
         }
         pace.turn(self.frames.load(Relaxed), Instant::now());
         pace.hurried.clone_from(&lock(&self.hurried));
@@ -1301,11 +1308,11 @@ mod tests {
             let (upload, done) = card.lay(&old, &read, &read.pieces((first, l.desc.mips)).0).expect("room");
             assert_eq!(done.len() as u32, (l.desc.mips - first) * tiles::slices(&l));
             let now = Instant::now();
-            card.send(Job { handle: 1, into: old.clone(), uploads: vec![upload], kept: None, since: now });
+            card.send(Job { handle: 1, into: old.clone(), uploads: vec![upload], kept: None, ahead: false, since: now });
             let new = Tex::new(&card, &k, &l, 0);
             let kept: Vec<(u32, u32)> = (first..l.desc.mips).flat_map(|m| (0..tiles::slices(&l)).map(move |s| (m, s))).filter_map(|(m, s)| Card::common(&old, &new, m, s)).collect();
             let uploads = if first > 0 { vec![card.lay(&new, &read, &read.pieces((0, first)).0).expect("room").0] } else { Vec::new() };
-            card.send(Job { handle: 2, into: new.clone(), uploads, kept: Some((old.clone(), kept)), since: now });
+            card.send(Job { handle: 2, into: new.clone(), uploads, kept: Some((old.clone(), kept)), ahead: false, since: now });
             assert_eq!(settle(&card, &mut worker), [1, 2]);
             for level in 0..l.desc.mips {
                 let want: Vec<u8> = (0..tiles::slices(&l)).flat_map(|s| painted[&(level, s)].clone()).collect();
@@ -1348,7 +1355,7 @@ mod tests {
         let mut fill = |worker: &mut Worker, n: u64| {
             let t = Tex::new(&card, &k, &l, 0);
             let upload = card.lay(&t, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0;
-            card.send(Job { handle: n, into: t.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+            card.send(Job { handle: n, into: t.clone(), uploads: vec![upload], kept: None, ahead: false, since: Instant::now() });
             settle(&card, worker);
             textures.push(t);
         };
@@ -1407,7 +1414,7 @@ mod tests {
                 uploads.push(card.lay(&t, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0);
                 painted_ = pieces;
             }
-            card.send(Job { handle: u64::from(n), into: t.clone(), uploads, kept: None, since: Instant::now() });
+            card.send(Job { handle: u64::from(n), into: t.clone(), uploads, kept: None, ahead: false, since: Instant::now() });
             all.push((t, l, painted_));
         }
         settle(&card, &mut worker);

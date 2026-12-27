@@ -143,7 +143,8 @@ pub(crate) enum Asked {
 /// What there is to show of a handle just now.
 pub(crate) enum Seen {
     /// This (`None`: the texture has no such view). `coming`: what the view is meant for is still on its way.
-    Here { what: Option<FileTexture>, coming: bool },
+    /// `written`: up to which write of the title's it has what lies in memory of the title's own ([`Files::asked`]; 0 for all others).
+    Here { what: Option<FileTexture>, coming: bool, written: u32 },
     /// Nothing yet, but the card is about to have it.
     Coming,
     Nothing,
@@ -362,8 +363,11 @@ struct Plain {
     /// The [`sum`] of what it was made from the last time, and another one that was seen in its memory since.
     sum: Option<u64>,
     seen: Option<u64>,
-    /// It was written while the one before was on its way.
-    again: bool,
+    /// How often what lies there was wanted: when the title wrote it, mostly. How many of those we had heard of before its memory was read the last
+    /// time, and how many before what is shown was read.
+    asked: u32,
+    read: u32,
+    there: u32,
     /// The object it belonged to is gone: what lies in the memory now may be anything.
     left: bool,
     /// No slot has shown it since this frame.
@@ -815,7 +819,7 @@ impl Files {
             name = name.filter(|&n| whole && store.enter(n, r.key, &tex));
         }
         r.flying += 1;
-        self.card.send(Job { handle, into: tex.clone(), uploads, kept, since });
+        self.card.send(Job { handle, into: tex.clone(), uploads, kept, ahead: false, since });
         if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
             store.leave(n, &old);
         }
@@ -919,7 +923,7 @@ impl Files {
     }
 
     /// Lays a loaded texture out and sends it to the card.
-    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8]) {
+    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8], ahead: bool) {
         let began = Instant::now();
         let read = Read { bytes, offset: 0, image: layout, shift: 0 };
         let (pieces, partly) = read.pieces((0, layout.desc.mips));
@@ -936,7 +940,7 @@ impl Files {
         }
         self.counts.laid.fetch_add(bytes.len() as u64, Relaxed);
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        self.card.send(Job { handle, into: tex.clone(), uploads, kept: None, since: began });
+        self.card.send(Job { handle, into: tex.clone(), uploads, kept: None, ahead, since: began });
     }
 
     // ---- The title's own memory.
@@ -950,7 +954,7 @@ impl Files {
             Some(&handle) => handle,
             None => {
                 let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None });
+                r.own = Some(Plain { address, sum: None, seen: None, asked: 0, read: 0, there: 0, left: true, alone: None });
                 let handle = books.insert(r)?;
                 books.plain.insert((address, key), handle);
                 handle
@@ -970,22 +974,42 @@ impl Files {
         self.books().plain.get(&(address, tiles::key(desc))).copied()
     }
 
-    /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is.
+    /// What lies in the title's memory now is on its way to the card: at once, or with the one that is, or behind it if that was read before.
     fn read_again(&self, handle: u64, r: &mut Record) {
-        let (Some(p), Some(layout)) = (&mut r.own, &r.layout) else { return };
-        p.again = r.flying > 0;
-        if p.again {
-            return;
+        let Some(p) = &mut r.own else { return };
+        p.asked = p.asked.wrapping_add(1);
+        if r.flying == 0 {
+            self.fetch(handle, r);
         }
+    }
+
+    /// A thread reads the title's memory next. (What the game loads may be hundreds of textures, and work that is done only once waits for this one:
+    /// it goes before all of them, here and on its way to the card.)
+    fn fetch(&self, handle: u64, r: &mut Record) {
+        let (Some(p), Some(layout)) = (&r.own, &r.layout) else { return };
         r.flying = 1;
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
-        lock(&self.loads.0).push_back(load);
+        let mut all = lock(&self.loads.0);
+        let behind = all.iter().take_while(|l| matches!(l.bytes, Bytes::At(_))).count();
+        all.insert(behind, load);
+        drop(all);
         self.loads.1.notify_one();
+    }
+
+    /// How often the title has written what lies in memory of its own (`None`: it is none of those). Whoever comes now needs one whose `written`
+    /// ([`Seen::Here`]) is as much.
+    pub(super) fn asked(&self, handle: u64) -> Option<u32> {
+        self.books().get(handle)?.own.as_ref().map(|p| p.asked)
     }
 
     /// Lays out what lies in the title's memory, if it is not what is shown already.
     fn load_plain(&self, l: &Load, address: u64) {
         self.counts.plain.fetch_add(1, Relaxed);
+        // (Noted before a byte is read: what is written from now on may be missing.)
+        match self.books().get(l.handle).and_then(|r| r.own.as_mut()) {
+            Some(p) => p.read = p.asked,
+            None => return,
+        }
         with_copy(address, l.layout.size as usize, |copy| {
             let new = {
                 let mut books = self.books();
@@ -997,7 +1021,7 @@ impl Files {
                 }
             };
             match copy {
-                Some((_, bytes)) if new => self.load(l.handle, &l.tex, &l.layout, bytes),
+                Some((_, bytes)) if new => self.load(l.handle, &l.tex, &l.layout, bytes, true),
                 Some(_) => {
                     self.counts.same.fetch_add(1, Relaxed);
                     self.arrive(l.handle, None);
@@ -1091,7 +1115,7 @@ impl Files {
     /// The card is through with a texture: every slot that shows its handle shows it.
     fn publish(&self, job: Job) {
         // (What the rows lay in is free again at once.)
-        let Job { handle, into: tex, uploads, kept, since } = job;
+        let Job { handle, into: tex, uploads, kept, since, .. } = job;
         drop((uploads, kept));
         let there = tex.there().is_some();
         let late = late_files();
@@ -1125,8 +1149,11 @@ impl Files {
                 if tex.is_some() {
                     r.shown = tex.cloned();
                 }
-                if r.own.as_ref().is_some_and(|p| p.again) {
-                    self.read_again(handle, r);
+                if let Some(p) = &mut r.own {
+                    p.there = p.read;
+                    if p.asked != p.read {
+                        self.fetch(handle, r);
+                    }
                 }
                 // (A slot whose handle never had anything keeps what it showed before.)
                 if r.shown.is_some() || r.own.is_some() { r.asks() } else { Vec::new() }
@@ -1148,13 +1175,9 @@ impl Files {
         }
     }
 
-    /// The next one that waits for a thread to lay it out is through when this returns.
+    /// What is laid out is through when this returns.
     #[cfg(test)]
-    pub(crate) fn once(&self) {
-        let next = lock(&self.loads.0).pop_front();
-        if let Some(l) = next {
-            self.lay(&l);
-        }
+    fn carry(&self) {
         let mut worker = Worker::default();
         loop {
             worker.turn(&self.card, &mut |d| self.done(d));
@@ -1163,6 +1186,16 @@ impl Files {
             }
             worker.wait(&self.card);
         }
+    }
+
+    /// The next one that waits for a thread to lay it out is through when this returns.
+    #[cfg(test)]
+    pub(crate) fn once(&self) {
+        let next = lock(&self.loads.0).pop_front();
+        if let Some(l) = next {
+            self.lay(&l);
+        }
+        self.carry();
     }
 
     /// Everything that was asked for is done when this returns.
@@ -1172,14 +1205,7 @@ impl Files {
             let Some(l) = lock(&self.loads.0).pop_front() else { break };
             self.lay(&l);
         }
-        let mut worker = Worker::default();
-        loop {
-            worker.turn(&self.card, &mut |d| self.done(d));
-            if worker.idle(&self.card) {
-                break;
-            }
-            worker.wait(&self.card);
-        }
+        self.carry();
         // (One that was written while it was on its way comes again.)
         if !lock(&self.loads.0).is_empty() {
             self.settle();
@@ -1189,7 +1215,7 @@ impl Files {
     fn lay(&self, l: &Load) {
         match &l.bytes {
             Bytes::Kept(bytes) => {
-                self.load(l.handle, &l.tex, &l.layout, bytes);
+                self.load(l.handle, &l.tex, &l.layout, bytes, false);
                 self.staged.fetch_sub(bytes.len(), Relaxed);
             }
             Bytes::At(address) => self.load_plain(l, *address),
@@ -1258,18 +1284,18 @@ impl Files {
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming) = {
+        let (tex, coming, written) = {
             let mut books = self.books();
             match books.get(handle) {
                 Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t)),
+                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there)),
                     None if r.flying > 0 => return Seen::Coming,
                     None => return Seen::Nothing,
                 },
                 None => return Seen::Nothing,
             }
         };
-        Seen::Here { what: shown(&tex, words), coming }
+        Seen::Here { what: shown(&tex, words), coming, written }
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -1278,7 +1304,10 @@ impl Files {
         let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
         let all: Vec<String> = of
             .map(|(r, turn)| {
-                let own = r.own.as_ref().map(|p| format!(", the title's own at {:#x} (again: {}, left: {})", p.address, p.again, p.left));
+                let own = r.own.as_ref().map(|p| {
+                    let (writes, left) = ([p.asked, p.read, p.there], p.left);
+                    format!(", the title's own at {:#x} (writes told of, read, shown: {writes:?}, left: {left})", p.address)
+                });
                 let shown = r.shown.as_ref().map(|t| t.held);
                 let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
                 format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
@@ -1289,13 +1318,12 @@ impl Files {
 
     /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for.
     pub(crate) fn now(&self, handle: u64, words: Option<&[u32; 10]>, limit: Duration) -> Option<FileTexture> {
-        let mut first = None;
+        let mut asked = None;
         let mut ready = || {
             let mut books = self.books();
             let Some(r) = books.get(handle) else { return true };
-            let first = *first.get_or_insert(r.came);
-            // (One the title writes faster than it is brought: the next may have been read before the last write, the one behind it was not.)
-            let enough = r.own.is_some() && r.came.wrapping_sub(first) >= 2;
+            // (One the title writes faster than it is brought: what was written before we came is enough.)
+            let enough = r.own.as_ref().is_some_and(|p| p.there.wrapping_sub(*asked.get_or_insert(p.asked)) as i32 >= 0);
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
         };
         if !ready() {
@@ -1535,7 +1563,7 @@ impl Files {
             self.loads.1.notify_one();
         } else {
             self.staged.fetch_sub(bytes.len(), Relaxed);
-            self.load(handle, &tex, &layout, bytes);
+            self.load(handle, &tex, &layout, bytes, false);
         }
         handle
     }

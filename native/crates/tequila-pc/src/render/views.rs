@@ -309,13 +309,17 @@ struct Own {
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
 const BRING: Duration = Duration::from_millis(50);
 
-/// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one
-/// the title writes itself. Above these the slot counts what came to it.
-const COMING: u8 = 1;
-const WORTH: u8 = 2;
-const WRITTEN: u8 = 4;
-const CAME: u8 = 8;
-const COUNTED: u8 = u8::MAX / CAME + 1;
+/// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, and it is worth waiting for (nobody has in vain). Above these
+/// two bits: up to which of the title's writes it shows one the title writes itself (`written` of [`Seen::Here`], but for its highest bits).
+const COMING: u32 = 1;
+const WORTH: u32 = 2;
+const WRITTEN: u32 = 4;
+
+/// Whether who came when the title had written `asked` times (`None`: it is no texture the title writes) need not wait at a slot with these bits.
+fn has_come(waits: u32, asked: Option<u32>) -> bool {
+    // (The difference of two numbers without their highest bits, less than zero in its upper half.)
+    waits & COMING == 0 || asked.is_some_and(|n| (waits / WRITTEN * WRITTEN).wrapping_sub(n.wrapping_mul(WRITTEN)) as i32 >= 0)
+}
 
 /// A slot that shows a texture of the files' kind.
 /// A view of a texture of ours nothing was done with yet: the slot shows nothing, in its turn `turn`.
@@ -427,7 +431,7 @@ pub(crate) struct Views {
     /// The handle each slot shows, or showed last, a texture of the files of.
     whose: Box<[AtomicU64]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
-    waits: Box<[AtomicU8]>,
+    waits: Box<[AtomicU32]>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
@@ -489,7 +493,7 @@ impl Views {
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
-            waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
+            waits: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
@@ -1591,7 +1595,8 @@ impl Views {
             return;
         }
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
-        self.waits[slot as usize].fetch_and(!WRITTEN, Release);
+        // (Another texture's writes are others.)
+        self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
         self.whose[slot as usize].store(handle, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
@@ -1603,19 +1608,16 @@ impl Views {
     /// The slot shows what there is of its texture just now, or waits for it.
     fn see(&self, slot: u32, now: Seen) {
         match now {
-            Seen::Here { what, coming } => self.show(slot, what, coming),
+            Seen::Here { what, coming, written } => self.show(slot, what, coming, written),
             // (Until then it shows what it did: as a rule the same texture with fewer levels.)
-            Seen::Coming => self.waits_for(slot, true),
-            Seen::Nothing => self.show(slot, None, false),
+            Seen::Coming => self.waits_for(slot, true, 0),
+            Seen::Nothing => self.show(slot, None, false, 0),
         }
     }
 
-    /// Something came to the slot: whether it waits for more.
-    fn waits_for(&self, slot: u32, coming: bool) {
-        let waits = &self.waits[slot as usize];
-        let w = waits.load(Relaxed);
-        let came = (w / CAME + 1) % COUNTED * CAME;
-        waits.store(came | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+    /// Something came to the slot, with what the title wrote until then: whether it waits for more.
+    fn waits_for(&self, slot: u32, coming: bool, written: u32) {
+        self.waits[slot as usize].store(written.wrapping_mul(WRITTEN) | if coming { COMING | WORTH } else { 0 }, Release);
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -1631,7 +1633,7 @@ impl Views {
     }
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
-    fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
+    fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool, written: u32) {
         match &what {
             Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
             None => self.null(slot, 4),
@@ -1643,7 +1645,7 @@ impl Views {
                 None => shard.remove(&slot),
             }
         };
-        self.waits_for(slot, coming);
+        self.waits_for(slot, coming, written);
         if let Some(k) = before {
             self.past(k);
         }
@@ -1661,13 +1663,12 @@ impl Views {
     pub(crate) fn bring(&self, slot: u32) {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
-        let first = waits.load(Acquire) / CAME;
-        // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
-        // behind it was not: nobody waits for a third.)
-        let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
+        let whose = self.whose[slot as usize].load(Acquire);
+        // (One the title writes itself may be written faster than it is brought: what was written before we came is enough.)
+        let asked = self.files.asked(whose);
         // (What makes it finer may be held for a later frame, and that frame may begin only after this.)
-        let hurried = self.files.hurry(self.whose[slot as usize].load(Acquire));
-        let came = self.files.wait(BRING, || there(waits.load(Acquire)));
+        let hurried = self.files.hurry(whose);
+        let came = self.files.wait(BRING, || has_come(waits.load(Acquire), asked));
         drop(hurried);
         let took = began.elapsed().as_micros() as u64;
         let c = &self.counts;
@@ -1834,7 +1835,7 @@ impl Shows for Views {
     fn awaited(&self, slot: u32, turn: u32, now: &dyn Fn() -> bool) {
         let _making = self.places.making(slot);
         if self.there(slot, turn) && now() {
-            self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, Release);
+            self.waits[slot as usize].fetch_or(COMING | WORTH, Release);
         }
     }
 }
@@ -2364,20 +2365,30 @@ mod tests {
         files.settle();
         assert_eq!((v.is_coming(54), reads(54)), (false, row(0)));
         files.memory_written(at);
+        files.memory_written(at);
         assert!(v.is_coming(54));
         std::thread::scope(|s| {
             let waits = s.spawn(|| v.bring(54));
             std::thread::sleep(Duration::from_millis(2));
-            for _ in 0..2 {
-                files.memory_written(at);
-                files.once();
-            }
+            // (Its memory is read after the write he waits for: the first that comes is enough, though there is another write by then.)
+            files.once();
+            files.memory_written(at);
             waits.join().expect("he goes on");
         });
         assert_eq!((v.is_coming(54), counts()), (true, [2, 0]));
         files.settle();
         assert_eq!((v.is_coming(54), reads(54)), (false, row(0)));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn who_waits_for_a_write_goes_by_what_the_slot_shows() {
+        let shows = |written: u32| written.wrapping_mul(WRITTEN) | COMING | WORTH;
+        assert!(has_come(WORTH, None) && !has_come(shows(9), None), "of all others he waits for the last");
+        assert_eq!([4, 5, 6].map(|n| has_come(shows(n), Some(5))), [false, true, true]);
+        // (After very many writes the numbers begin anew.)
+        assert_eq!([u32::MAX, 0, 1].map(|n| has_come(shows(n), Some(0))), [false, true, true]);
+        assert!(has_come(shows(1 << 30), Some(1 << 30)));
     }
 
     /// Corners' positions begin on any four bytes of the game's buffers. A program reads two of them through each view.

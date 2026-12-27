@@ -348,6 +348,12 @@ there for good, and draws waited 50 ms for something that had come.
 Textures of the game's that lie in its own memory at a plain address (about ten in a frame) are read from there by the same books: when the engine makes
 an object there, when it closes a lock it wrote through, when its film player has a picture ready, and now and then, for what nobody says.
 
+The engine writes some of them every other frame, and work that is done only once waits for them (`Views::bring`). So they go before everything the game
+loads, both where the threads lay textures out and on the way to the card, and the writes are counted: a texture knows how many the title had told of
+before its memory was read. Whoever waits is content with the first that has all writes from before he came. (Before, he waited until two had come, each
+behind hundreds of loaded textures: in a player's log that was the most frequent long wait while driving, up to the full 50 ms. Measured without the
+game, with 1200 textures loaded a frame, debug build: 42 ms before, 0.7 ms after.)
+
 ## A limit for the card's memory
 
 By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
