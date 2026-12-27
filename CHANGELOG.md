@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## v0.7.3-marc.4 (2026-12-27) — in progress
+
+Not released yet: the notes are written at the release.
+
 ## v0.7.3-marc.3 (2026-12-27) — Fewer freezes, less work per frame, and better support for mods
 
 > Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
