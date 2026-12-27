@@ -1,8 +1,31 @@
 # Changelog — Tequila
 
-## v0.7.3-marc.3 (2026-12-27) — in progress
+## v0.7.3-marc.3 (2026-12-27) — Fewer freezes, less work per frame, and better support for mods
 
-Not released yet: the notes are written at the release.
+> Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
+
+**Coming from marc.1 or marc.2?** Turn on **Include Marc Fork Updates** to get this build in the launcher. **From marc.6 or older,** download it by hand: your launcher offers the official 0.7.2 instead.
+
+**Thanks to [@albiiced](https://github.com/albiiced)** for the pause menu fix, the optimizations, the Homestead change and the save events for mods.
+
+**How it was tested:** by our automated tests. **We did not measure FPS,** so please tell us whether it runs better or worse for you: press **Report a problem** and paste the `.zip` in chat.
+
+### Performance (Native)
+- **Fewer short freezes while the game loads new areas.** A few small textures that the game keeps changing had to wait behind everything that was loading, which could stop the picture for up to 50 ms. They now go first.
+- **Less work per frame, on any graphics card:** only data that changed is sent to the card, and there are fewer waits and fewer repeated driver calls. `LARP_PC_RENDER_REUSE=0` and `LARP_PC_RENDER_WRITTEN_PARTS=0` turn two parts of this off.
+- **Shaders the game is waiting for are prepared before the others.**
+
+### Fixed (Native)
+- **Trophies** and **Tequila menu** in the pause menu open every time. Before, only the first press in a session worked, and later ones could open the game's own settings.
+
+### Mods (Native)
+- **Homestead loads before all other mods,** and the others wait until it has found the game, 3 seconds at most. Your saved load order is not changed. `TEQUILA_HOMESTEAD_START=0` turns this off. Without Homestead nothing changes.
+- **For mod makers:** `tequila_story_subscribe_v1` tells a mod when a Story Mode save was loaded or written, so it can keep its own data matched to each save. Save files stay the same.
+
+### Known problems
+- **Longer freezes of half a second or more,** where the graphics card stops for a moment: one player reported them, and the cause is not known yet.
+- **Shadows flicker with DLSS** inside some stores, less so with DLAA: not looked into yet.
+- **Bright squares on dark ground** or in reflections (#71): the cause is not known yet.
 
 ## v0.7.3-marc.2 (2026-12-27) — Ray Reconstruction and Max RT on every card, and a search in Settings
 
