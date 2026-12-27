@@ -10,6 +10,8 @@
 
 ### Performance (Native)
 - **Shorter freezes when the processor is busy,** most of all with 6 cores or fewer. The threads that bring textures to the graphics card could be kept waiting by the game's own threads, for up to a tenth of a second in our test. They now go first. This does not remove every freeze.
+- **The map and scopes no longer freeze the game for up to 0.4 seconds each time** when the graphics card runs short of memory. This came with marc.2. It can still happen once per session, or more often when the memory is nearly full.
+- **Less shared memory in use after long sessions.** Memory that textures are loaded through now goes back while you play.
 
 ### Fixed (Native)
 - **The phone's gallery and camera work with the data folder on a drive `G:` or `T:`** (#140). Before, the game said it was not saved properly and the phone froze.
