@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## v0.7.3-marc.2 (2026-12-27) — in progress
+
+Not released yet: the notes are written at the release.
+
 ## v0.7.3-marc.1 (2026-12-27) — Everything from the official 0.7.2, plus the fork's own options
 
 > Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
