@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## v0.7.3-marc.3 (2026-12-27) — in progress
+
+Not released yet: the notes are written at the release.
+
 ## v0.7.3-marc.2 (2026-12-27) — Ray Reconstruction and Max RT on every card, and a search in Settings
 
 > Community build of Marc's fork. An official `recompdev/tequila` release always takes priority in **Check for Updates**.
@@ -18,7 +22,7 @@
 - **Lost shader files** can be restored by the launcher again. In our earlier builds it did not know its own files.
 
 ### Known problems
-- **Some trees stay blurry** even when you stand near them: we are looking into it.
+- **Trees that stay blurry:** far trees are meant to look simpler. If one stays a blob when you stand right next to it, please send a screenshot and the `.zip` from **Report a problem**.
 - **Bright squares on dark ground** or in reflections (#71): the cause is not known yet.
 
 ## v0.7.3-marc.1 (2026-12-27) — Everything from the official 0.7.2, plus the fork's own options
