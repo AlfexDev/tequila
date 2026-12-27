@@ -387,6 +387,13 @@ pub(crate) fn in_world() -> bool {
     base != 0 && in_play(base)
 }
 
+/// Whether there is a local player, in play or not: from some frames before the first picture of the world on.
+pub fn has_player() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: a `.data` global of build 1.0.2.1.
+    base != 0 && unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() } != 0
+}
+
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
