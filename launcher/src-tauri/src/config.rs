@@ -78,9 +78,6 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
-    /// Forces Ray Reconstruction & Max Ray Tracing on <10 GB GPUs (`LARP_RR_FORCE=1`).
-    #[serde(default)]
-    pub rr_force: bool,
     // The profile importer constructs and reads this numeric override directly.
     // Both forms share one JSON key and only one value reaches the engine.
     #[serde(skip)]
@@ -231,7 +228,6 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
-            rr_force: false,
             mip_bias: None,
             mip_bias_mode: "stable".into(),
             prepare_mode: "fast".into(),
@@ -1003,6 +999,14 @@ mod tests {
         let reloaded: Config = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         assert!(reloaded.launch.console_reviewed);
         assert_eq!(reloaded.launch.console, "series-s");
+    }
+
+    /// Ray Reconstruction and Max Ray Tracing had a switch to force them on small cards. A file that has it still loads, and loses it.
+    #[test]
+    fn a_file_with_the_old_force_switch_still_loads() {
+        let old: super::Config = serde_json::from_str(r#"{"launch":{"console":"series-s","rrForce":true,"hidePipelineBanner":true}}"#).unwrap();
+        assert_eq!((old.launch.console.as_str(), old.launch.hide_pipeline_banner), ("series-s", true));
+        assert!(!serde_json::to_string(&old).unwrap().contains("rrForce"));
     }
 
     use super::*;

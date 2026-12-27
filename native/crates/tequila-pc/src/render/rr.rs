@@ -11,7 +11,7 @@
 //! is said once, DLSS makes the picture alone. From Darner's `dlss/rr.rs` and Tequila's `rr.rs`, `rr/convert.rs`, `rrdecode.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -65,93 +65,16 @@ pub(super) fn is_offered() -> bool {
     THERE.load(Relaxed)
 }
 
-pub(super) fn is_no_room() -> bool {
-    NO_ROOM.load(Relaxed)
-}
-
 /// The player wants it, whether or not it is to be had.
 pub(super) fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
-/// Whether it is to make the pictures.
+/// Whether it is to make the pictures. However little memory the card has: what lies unused goes ([`super::rest`]), and the engine streams textures with
+/// less detail (`system::pool_size`), before this is taken from the player.
 #[inline]
 pub(super) fn on() -> bool {
-    ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed) && !NO_ROOM.load(Relaxed)
-}
-
-/// The card has too little memory for it just now.
-static NO_ROOM: AtomicBool = AtomicBool::new(false);
-/// On a card with less than this what it needs does not fit beside generated pictures, nor while memory is short. (One of 10 GB has some 9.3 GiB for us.)
-pub(super) const NEEDS_CARD: u64 = 19 << 29;
-/// So long after that was so last it stays away: it is not to come and go.
-const STAYS_AWAY_MS: u64 = 15_000;
-
-fn is_truthy_env(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-}
-
-fn forced_from(rr_force: Option<&str>, force_rt: Option<&str>) -> bool {
-    rr_force.is_some_and(is_truthy_env) || force_rt.is_some_and(is_truthy_env)
-}
-
-/// Whether `LARP_RR_FORCE` (or alias `LARP_FORCE_RT`) keeps Ray Reconstruction on even on small cards.
-pub(super) fn forced() -> bool {
-    static FORCED: OnceLock<bool> = OnceLock::new();
-    *FORCED.get_or_init(|| {
-        let rr = std::env::var("LARP_RR_FORCE").ok();
-        let rt = std::env::var("LARP_FORCE_RT").ok();
-        forced_from(rr.as_deref(), rt.as_deref())
-    })
-}
-
-/// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
-fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
-    if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
-}
-
-/// Whether Max Ray Tracing (`beer_rr`) can safely patch the title at startup:
-/// on cards below [`NEEDS_CARD`] Ray Reconstruction steps aside under frame
-/// generation or VRAM pressure, which would leave raw rays without a denoiser.
-pub(super) fn enough_card_for_raw(room: u64, forced: bool) -> bool {
-    forced || room == 0 || room >= NEEDS_CARD
-}
-
-/// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while
-/// pictures are generated or memory is short. (`LARP_RR_FORCE=1`: never.) From Tequila's `rr.rs` (GPL-3.0-or-later).
-pub(super) fn has_room(room: u64, short: bool) {
-    static BEGAN: OnceLock<Instant> = OnceLock::new();
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    if !ASKED.load(Relaxed) || !THERE.load(Relaxed) || room == 0 {
-        return;
-    }
-    if forced() {
-        return;
-    }
-    let now = BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let was = NO_ROOM.load(Relaxed);
-    if room >= NEEDS_CARD && !was {
-        return;
-    }
-    let generates = super::generate::wanted().is_ok_and(|n| n > 0);
-    let (is, last) = no_room(room, generates, short, was, now, LAST.load(Relaxed));
-    LAST.store(last, Relaxed);
-    NO_ROOM.store(is, Relaxed);
-    match (was, is) {
-        (false, true) => {
-            tracing::info!(
-                "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (LARP_RR_FORCE=1: it does not)",
-                room >> 20,
-                if generates { "pictures are generated" } else { "memory is short" }
-            );
-            super::dlss::log_state("rr_no_room");
-        }
-        (true, false) => {
-            tracing::info!("Ray Reconstruction: there has been room for it for {} s: it is back", STAYS_AWAY_MS / 1000);
-            super::dlss::log_state("rr_room_ok");
-        }
-        _ => {}
-    }
+    ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed)
 }
 
 /// Which of the engine's own filters `LARP_TITLE_DENOISERS` leaves out: none unless it is said. Without them the model has rawer light to see, but
@@ -637,20 +560,3 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
 #[cfg(test)]
 #[path = "rr_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod force_tests {
-    use super::forced_from;
-
-    #[test]
-    fn forced_accepts_larp_rr_force_and_larp_force_rt_aliases() {
-        assert!(!forced_from(None, None));
-        assert!(!forced_from(Some("0"), Some("false")));
-        assert!(!forced_from(Some("off"), Some("no")));
-        for truthy in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
-            assert!(forced_from(Some(truthy), None), "LARP_RR_FORCE={truthy:?}");
-            assert!(forced_from(None, Some(truthy)), "LARP_FORCE_RT={truthy:?}");
-        }
-        assert!(forced_from(Some("0"), Some("1")));
-    }
-}

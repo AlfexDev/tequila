@@ -217,7 +217,7 @@ const VENDOR_NVIDIA: u32 = 0x10de;
 const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_INTEL: u32 = 0x8086;
 /// Minimum dedicated VRAM before the PS5 Pro preset enables DLSS Ray Reconstruction
-/// automatically (10 GiB floor, aligned with the runtime 9.5 GiB `NEEDS_CARD` guard).
+/// automatically. Below it the player can still switch it on, and it stays on.
 const RR_PRESET_MIN_VRAM_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Minimum dedicated VRAM before defaulting to Series X (~11 GiB floor covering
 /// 12 GB-class cards with WDDM/GiB rounding; 8–10 GB cards start on Series S).

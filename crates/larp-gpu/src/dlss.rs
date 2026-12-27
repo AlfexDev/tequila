@@ -1005,8 +1005,6 @@ pub(crate) fn log_state(reason: &str) {
     let rt_mode = std::env::var("LARP_RT").unwrap_or_else(|_| "unset".to_owned());
     let rr_asked = crate::rr::asked();
     let rr_available = rr_available();
-    let rr_vram_deferred = crate::rr::is_vram_deferred();
-    let rr_forced = crate::rr::forced();
     let sr_preset = NGX.get().map_or_else(|| preset_name(preset()), |ngx| preset_name(ngx.preset));
     let rr_preset = preset_name(crate::rr::preset());
     let active_preset = preset_name(resolve_active_preset(
@@ -1020,8 +1018,6 @@ pub(crate) fn log_state(reason: &str) {
         rt_mode = %rt_mode,
         rr_asked,
         rr_available,
-        rr_vram_deferred,
-        rr_forced,
         sr_preset = %sr_preset,
         rr_preset = %rr_preset,
         active_preset = %active_preset,
