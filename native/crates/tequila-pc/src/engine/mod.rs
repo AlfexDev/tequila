@@ -49,6 +49,7 @@ pub mod shapes;
 mod small;
 mod spins;
 mod split;
+mod sun_shadow_width;
 mod tables;
 mod textures;
 pub mod threads;
@@ -159,6 +160,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         weathers::install(base)?;
     }
     cutscene_bars::install(base);
+    // SAFETY: by contract.
+    unsafe { sun_shadow_width::install(base) };
     ultra::install(base);
     hair::install(base, image::BYTES);
     // SAFETY: by contract.
