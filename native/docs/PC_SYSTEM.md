@@ -231,6 +231,11 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
 - Everybody who touches the saves waits for those who asked before, updates under way included.
 - 256 MiB in all, 16 MiB in one update.
 - When the game ends, updates handed in have eight seconds to get to disk. (It takes some hundredths of a second.)
+- **A mod may ask to hear of the story's saves** (`system/story_events.rs`; the program's `tequila_story_subscribe_v1(listener, mode)`, 1 to register, 0 to
+  stop): `listener(what, slot, version, hash, hash)`, `what` 1 for a load the game has, 2 for a save that is on disk as a whole. The hash is the first 16
+  bytes of the BLAKE3 of `Save Game Data`, in slots `SARC0000` to `SARC9999`; what is shorter than 64 KiB is no story. Who registers late hears of the last
+  load at once. One mod at a time, one call after the other. A thread of its own calls it, so no save and no load waits for the mod; only at the end of the
+  game it has half a second to hear of the last save. Without a mod none of this happens.
 
 ### The game and its machine
 
