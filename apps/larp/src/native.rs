@@ -238,6 +238,16 @@ const PROGRAMS: u64 = 512 << 20;
 const SPARE: u64 = 4 << 30;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Puts Microsoft's Direct3D runtime beside `tequila.exe` where it is missing ([`parts::own_runtime`]). What goes wrong is said, and Windows decides.
+pub(crate) fn own_runtime() {
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+    match beside.as_deref().map(parts::own_runtime) {
+        Some(Ok(true)) => tracing::info!("Direct3D: D3D12\\D3D12Core.dll was missing beside tequila.exe, or another version, and is there now"),
+        Some(Err(why)) => tracing::warn!("Direct3D: D3D12\\D3D12Core.dll beside tequila.exe: {why:#}"),
+        _ => {}
+    }
+}
+
 /// What `tequila run` was given.
 pub(crate) struct Run<'a> {
     pub(crate) game: &'a Path,

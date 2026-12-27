@@ -968,6 +968,8 @@ struct RunReport {
     lost: bool,
     /// Why the native game says it cannot start.
     cannot: Option<String>,
+    /// The error `tequila.exe` ended with (`Error: …`, its last line of that kind).
+    error: Option<String>,
 }
 
 /// What a run's own lines say of how it ended.
@@ -979,6 +981,7 @@ struct Findings {
     removal_reason: Option<u32>,
     lost: bool,
     cannot: Option<String>,
+    error: Option<String>,
 }
 
 impl Findings {
@@ -996,6 +999,9 @@ impl Findings {
             || (!self.fault.is_empty() && self.fault.len() < 4 && lower.trim_start().starts_with("title said:"))
         {
             self.fault.push(text.trim().trim_start_matches("larp: ").to_owned());
+        }
+        if let Some(why) = text.strip_prefix("Error: ").map(str::trim).filter(|why| !why.is_empty()) {
+            self.error = Some(why.to_owned());
         }
         self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode") || lower.contains("--native"))
             && (lower.contains("unrecognized subcommand")
@@ -1023,6 +1029,7 @@ impl Findings {
             removal_reason: self.removal_reason,
             lost: self.lost,
             cannot: self.cannot,
+            error: self.error,
         }
     }
 }
@@ -1702,12 +1709,30 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
     }
+    if let Some(error) = report.error.as_deref().filter(|_| report.exit.code() == Some(1)) {
+        return diagnose_error(kind, error);
+    }
     let mut tail = read_recent_crash_tail(root, data_dir);
     for line in &report.fault {
         tail.push('\n');
         tail.push_str(line);
     }
     diagnose_exit_code(kind, report.exit.code(), &tail)
+}
+
+/// `tequila.exe` ended by itself and said why (exit code 1).
+fn diagnose_error(kind: Kind, error: &str) -> String {
+    if error.to_ascii_lowercase().contains("0x887e0003") {
+        return format!(
+            "{} could not start Direct3D 12 (0x887E0003): Microsoft's D3D12Core.dll is missing or another version. Open Runtimes and install Direct3D 12 Agility SDK.",
+            kind.label()
+        );
+    }
+    let mut why: String = error.chars().take(400).collect();
+    if why.len() < error.len() {
+        why.push('…');
+    }
+    format!("{} stopped: {why}", kind.label())
 }
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also
@@ -2112,6 +2137,14 @@ mod tests {
         cannot.read_native("ERROR tequila: the game cannot start: no render.pack ");
         let message = diagnose_exit(Kind::Play, &cannot.report(exit), Path::new("x"), Path::new(""));
         assert_eq!(message, "The native version cannot start: no render.pack");
+        let said = |lines: &[&str]| {
+            let mut findings = Findings::default();
+            lines.iter().for_each(|line| findings.read(line));
+            diagnose_exit(Kind::Play, &findings.report(exit), Path::new("x"), Path::new(""))
+        };
+        assert_eq!(said(&["Error: the first", "Error: no room on the drive"]), "Play stopped: no room on the drive");
+        assert!(said(&["Error: The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"]).contains("Open Runtimes"));
+        assert!(said(&["INFO nothing said", "Error: "]).contains("exit code 1"));
     }
 
     #[test]
