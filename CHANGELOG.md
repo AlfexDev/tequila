@@ -20,7 +20,11 @@
 - **TVs that are on where you load your save play their programme with Skip intro on.** Before, they could stay green.
 - **Left click shoots with the jf-pc-native-controls mod** and no controller plugged in. The game never took the mod's controls for a controller of the player's. Not confirmed in the game yet.
 
+### Fixed (Classic)
+- **Play works in a newly unzipped folder.** Classic needs a Direct3D file from Microsoft that came only with a visit to **Runtimes**; without it, Play ended with exit code 1. Tequila now puts it there itself.
+
 ### Launcher
+- **"Exit code 1" now comes with the reason.** The launcher shows the error Tequila gave, for example that Resizable BAR is not active.
 - **MFG-Unlocker 1.8.2.** If you use it, press **Update** on the Play page or in Runtimes; until then you keep the version you have. 3x and 4x were not tested.
 
 ### Known problems
