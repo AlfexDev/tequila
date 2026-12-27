@@ -6,12 +6,12 @@
 
 **Coming from marc.1?** Turn on **Include Marc Fork Updates** to get this build in the launcher. **From marc.6 or older,** download it by hand: your launcher offers the official 0.7.2 instead.
 
-**How it was tested:** in the game on one PC, where Ray Reconstruction, Max Ray Tracing and the search worked, and by our automated tests. **Whether 8 GB cards stay within their memory now is not confirmed yet.** If you have one, please tell us how it goes: press **Report a problem** and paste the `.zip` in chat.
+**How it was tested:** in the game on one PC, where Ray Reconstruction, Max Ray Tracing and the search worked and no sudden popping was seen, and by our automated tests. **Whether 8 GB cards stay within their memory now is not confirmed yet.** If you have one, please tell us how it goes: press **Report a problem** and paste the `.zip` in chat.
 
 ### Ray tracing (Native)
 - **Ray Reconstruction and Max Ray Tracing stay on when you turn them on,** whatever card you have. The **Force Ray Reconstruction & Max RT** option is gone, because it is no longer needed.
 - **Less graphics memory in use:** pictures the game no longer draws into give their memory back. When the card still runs short, textures make room, so some may be less sharp for a while.
-- **Cars and people show up in ray-traced reflections from farther away,** up to about twice as far as before on the lowest setting. They still pop in, only farther from you. What it costs in FPS was not measured. `LARP_RT_FAR_OBJECTS=0` goes back.
+- **Fixed: cars and people popping into reflections close to you.** They now show up in ray-traced reflections from farther away, up to about twice as far as before on the lowest setting. What it costs in FPS was not measured. `LARP_RT_FAR_OBJECTS=0` goes back.
 
 ### Launcher
 - **Search in Settings:** type a word above the tabs, or press `Ctrl+K` on any page, and go straight to the setting. It works in every language of the launcher.
