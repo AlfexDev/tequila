@@ -12,6 +12,7 @@
 - **Shorter freezes when the processor is busy,** most of all with 6 cores or fewer. The threads that bring textures to the graphics card could be kept waiting by the game's own threads, for up to a tenth of a second in our test. They now go first. This does not remove every freeze.
 - **The map and scopes no longer freeze the game for up to 0.4 seconds each time** when the graphics card runs short of memory. This came with marc.2. It can still happen once per session, or more often when the memory is nearly full.
 - **Less shared memory in use after long sessions.** Memory that textures are loaded through now goes back while you play.
+- **659 more shaders are prepared before you play.** They used to load in the middle of the game, once on every PC. The first start after this update prepares them, so it can take a little longer. Shaders nobody has met yet can still load while you play.
 
 ### Fixed (Native)
 - **The phone's gallery and camera work with the data folder on a drive `G:` or `T:`** (#140). Before, the game said it was not saved properly and the phone froze.
@@ -19,11 +20,15 @@
 - **TVs that are on where you load your save play their programme with Skip intro on.** Before, they could stay green.
 - **Left click shoots with the jf-pc-native-controls mod** and no controller plugged in. The game never took the mod's controls for a controller of the player's. Not confirmed in the game yet.
 
+### To try (Native)
+- **Crisper soft shadows, off by default:** `setx LARP_SUN_SHADOW_WIDTH 10` and a restart of the launcher make shadows of leaves and blinds sharper with Soft Shadows on Medium or higher. 25 is softer, 5 is sharper; `setx LARP_SUN_SHADOW_WIDTH 100` goes back. Please tell us how it looks, god rays and fog included.
+
 ### Launcher
 - **MFG-Unlocker 1.8.2.** If you use it, press **Update** on the Play page or in Runtimes; until then you keep the version you have. 3x and 4x were not tested.
 
 ### Known problems
 - **Blurry shadows** with Soft Shadows on Medium or higher, more so with DLSS. Low is crisp, but takes away the god rays and much of the fog.
+- **Grainy or streaky water** with Ray Reconstruction and Max Ray Tracing: not looked into yet.
 - **Cards with 8 GB** can fill up after a while of play, which can make the game stutter.
 - **Longer freezes of half a second or more,** where the graphics card stops for a moment: the cause is not known yet.
 - **Shadows flicker with DLSS** inside some stores. DLAA is said to avoid it.
