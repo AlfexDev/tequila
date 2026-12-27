@@ -1,12 +1,14 @@
 //! Films the player does not want to see (docs/PC_SYSTEM.md, "Films"): those before the menu, and the moving pictures of the menu.
 //!
 //! The library opens a film as ever. One that is left out is put on its last picture before its first one is shown, and none of it is unpacked: the
-//! engine sees that it is over and goes on. Only the functions the engine calls for an open film are ours, and all of them take the film first and
-//! three plain arguments at the most, so four are handed on as they are. Once the world is there every film plays: a mission waits for its own.
+//! engine sees that it is over and goes on. It still shows the film's memory for some frames, and nought in there is green: we make it black. Only
+//! the functions the engine calls for an open film are ours, and all of them take the film first and three plain arguments at the most, so four are
+//! handed on as they are. Once there is a player every film plays: a mission waits for its own, and a television that is on where the game was saved
+//! opens its films before the first picture of the world is drawn. (Left out, they were green for as long as they were open.)
 //! From Darner's `bink.rs` by C-GDev (GPL-3.0-or-later).
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::*};
 use std::time::Instant;
 
 use super::tasks::lock;
@@ -38,11 +40,21 @@ const AGAIN: u32 = 0x80;
 type Call = extern "system" fn(*mut Film, usize, usize, usize) -> usize;
 
 /// The library's functions, ours in their place, and theirs.
-const NAMES: [&str; 9] =
-    ["BinkClose", "BinkWait", "BinkShouldSkip", "BinkDoFrame", "BinkDoFrameAsync", "BinkDoFrameAsyncMulti", "BinkDoFrameAsyncWait", "BinkNextFrame", "BinkGoto"];
+const NAMES: [&str; 10] = [
+    "BinkClose",
+    "BinkWait",
+    "BinkShouldSkip",
+    "BinkDoFrame",
+    "BinkDoFrameAsync",
+    "BinkDoFrameAsyncMulti",
+    "BinkDoFrameAsyncWait",
+    "BinkNextFrame",
+    "BinkGoto",
+    "BinkRegisterFrameBuffers",
+];
 // (There is no picture to wait for, to pass over or to go to; and what is begun is done.)
-const OURS: [Call; 9] = [close, of::<1, 0>, of::<2, 0>, of::<3, 0>, of::<4, 1>, of::<5, 1>, of::<6, 1>, of::<7, 0>, of::<8, 0>];
-static THEIRS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+const OURS: [Call; 10] = [close, of::<1, 0>, of::<2, 0>, of::<3, 0>, of::<4, 1>, of::<5, 1>, of::<6, 1>, of::<7, 0>, of::<8, 0>, memory];
+static THEIRS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
 
 /// Whoever is to be called for the library's function `name`, which is at `at`.
 pub(super) fn instead(name: &str, at: usize) -> usize {
@@ -53,6 +65,11 @@ pub(super) fn instead(name: &str, at: usize) -> usize {
 
 /// The open films that were looked at, and whether each is left out.
 static OPEN: Mutex<Option<HashMap<usize, (bool, Option<Instant>)>>> = Mutex::new(None);
+
+/// Whether the game is past what may be left out. The `first` film is the one it opens with, whatever is said of a player.
+fn in_the_world(drawn: bool, player: bool, first: bool) -> bool {
+    drawn || player && !first
+}
 
 fn left_out(which: u8, again: bool, pictures: u32, in_the_world: bool) -> bool {
     pictures > 0 && !in_the_world && (which == 2 || which == 1 && !again)
@@ -68,7 +85,9 @@ fn is_left_out(film: *mut Film) -> bool {
         let Film { width, height, pictures, flags, .. } = unsafe { film.read_unaligned() };
         let again = flags & AGAIN != 0;
         // (Other tests of this process draw worlds of theirs.)
-        let in_the_world = !cfg!(test) && crate::render::frames::world_drawn();
+        static FIRST: AtomicBool = AtomicBool::new(true);
+        let first = FIRST.swap(false, Relaxed);
+        let in_the_world = !cfg!(test) && in_the_world(crate::render::frames::world_drawn(), tequila_input::has_player(), first);
         let out = left_out(WHICH.load(Relaxed), again, pictures, in_the_world);
         let what = if out { "left out" } else { "played" };
         tracing::info!("films: one of {width}x{height} with {pictures} pictures{} is {what}", if again { ", over and over," } else { "" });
@@ -95,6 +114,49 @@ extern "system" fn of<const I: usize, const DONE: usize>(film: *mut Film, a: usi
     if is_left_out(film) { DONE } else { theirs(I)(film, a, b, c) }
 }
 
+/// Where a film's pictures go, as the engine describes it to the library.
+#[repr(C)]
+struct Memory {
+    sets: i32,
+    /// Of the brightness, and of each of the two colours.
+    bright: [u32; 2],
+    colour: [u32; 2],
+    now: u32,
+    planes: [[Plane; 5]; 3],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Plane {
+    at: *mut u8,
+    there: u32,
+    pitch: u32,
+}
+const _: () = assert!(std::mem::offset_of!(Memory, planes) == 0x18 && size_of::<Plane>() == 16);
+
+/// Black, in every set: no brightness, and colours in the middle of their range. (What else a film may have says nothing about the colour.)
+///
+/// # Safety
+/// The planes that are there can be written for as many rows as is said.
+unsafe fn blacken(memory: &Memory) {
+    for set in memory.planes.iter().take(memory.sets.max(0) as usize) {
+        for (plane, rows, value) in [(set[0], memory.bright[1], 0), (set[1], memory.colour[1], 0x80), (set[2], memory.colour[1], 0x80)] {
+            if plane.there != 0 && !plane.at.is_null() {
+                // SAFETY: by contract.
+                unsafe { plane.at.write_bytes(value, plane.pitch as usize * rows as usize) };
+            }
+        }
+    }
+}
+
+/// The engine says where the pictures go, before the first one. Nobody writes any for a film that is left out.
+extern "system" fn memory(film: *mut Film, a: usize, b: usize, c: usize) -> usize {
+    if a != 0 && is_left_out(film) {
+        // SAFETY: the engine's description of memory it made for the library to write to.
+        unsafe { blacken(&*(a as *const Memory)) };
+    }
+    theirs(9)(film, a, b, c)
+}
+
 extern "system" fn close(film: *mut Film, a: usize, b: usize, c: usize) -> usize {
     // (Another film may lie in its place.)
     let was = lock(&OPEN).as_mut().and_then(|open| open.remove(&(film as usize)));
@@ -115,6 +177,31 @@ mod tests {
         assert_eq!([0, 1, 2].map(|which| left_out(which, false, 300, false)), [false, true, true]);
         assert_eq!([0, 1, 2].map(|which| left_out(which, true, 300, false)), [false, false, true]);
         assert!(!left_out(2, false, 300, true) && !left_out(2, false, 0, false));
+    }
+
+    /// A television that is on where the game was saved: its films are opened when there is a player, but no picture of the world yet.
+    #[test]
+    fn a_film_plays_once_there_is_a_player_but_for_the_first() {
+        assert!(in_the_world(false, true, false) && in_the_world(true, false, true) && in_the_world(true, true, false));
+        assert!(!in_the_world(false, true, true) && !in_the_world(false, false, false));
+    }
+
+    #[test]
+    fn the_memory_of_a_film_left_out_is_black() {
+        let mut bytes = vec![7u8; 3 * 100];
+        let at = bytes.as_mut_ptr();
+        let none = Plane { at: std::ptr::null_mut(), there: 0, pitch: 0 };
+        // Two sets of 8 by 4 with colours of 4 by 2, in rows of 10 and 5 bytes; the fourth plane is there, too, and the last set is not in use.
+        // SAFETY: within the bytes.
+        let plane = |from: usize, pitch| Plane { at: unsafe { at.add(from) }, there: 1, pitch };
+        let set = |from| [plane(from, 10), plane(from + 40, 5), plane(from + 50, 5), plane(from + 60, 10), none];
+        let memory = Memory { sets: 2, bright: [8, 4], colour: [4, 2], now: 0, planes: [set(0), set(100), set(200)] };
+        // SAFETY: as described.
+        unsafe { blacken(&memory) };
+        for set in bytes[..200].chunks(100) {
+            assert!(set[..40].iter().all(|&b| b == 0) && set[40..60].iter().all(|&b| b == 0x80) && set[60..].iter().all(|&b| b == 7));
+        }
+        assert!(bytes[200..].iter().all(|&b| b == 7));
     }
 
     #[test]
