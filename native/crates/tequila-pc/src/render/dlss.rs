@@ -532,8 +532,6 @@ pub(crate) fn log_state(reason: &str) {
     let rr_asked = rr::asked();
     let rr_offered = rr::is_offered();
     let rr_on = rr::on();
-    let rr_no_room = rr::is_no_room();
-    let rr_forced = rr::forced();
     let sr_asked_preset = asked_model().map_or_else(|| "auto".to_owned(), letter);
     let rr_asked_preset = match rr::model() {
         0 => "auto".to_owned(),
@@ -547,8 +545,6 @@ pub(crate) fn log_state(reason: &str) {
         rr_asked,
         rr_offered,
         rr_on,
-        rr_no_room,
-        rr_forced,
         sr_asked_preset = %sr_asked_preset,
         rr_asked_preset = %rr_asked_preset,
         active_preset = %active_preset,
