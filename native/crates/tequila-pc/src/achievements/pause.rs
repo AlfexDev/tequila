@@ -1109,11 +1109,18 @@ struct First {
     resume: Option<Resume>,
 }
 
+// Track releases even when the previous press belonged to the game.
+fn confirm_pressed(previous: &mut bool, down: bool) -> bool {
+    let pressed = down && !*previous;
+    *previous = down;
+    pressed
+}
+
 /// A frame's input before the game has it ([`tequila_input::Host::first_look`]): a press that confirms one of our entries is ours.
 pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
     static FIRST: Mutex<First> = Mutex::new(First { confirmed: false, resume: None });
     let mut first = FIRST.lock().unwrap_or_else(PoisonError::into_inner);
-    let new = confirms && !std::mem::replace(&mut first.confirmed, confirms);
+    let new = confirm_pressed(&mut first.confirmed, confirms);
     if let Some(step) = first.resume {
         let (look, next) = step.step(held, Instant::now());
         first.resume = next;
@@ -1164,6 +1171,18 @@ mod tests {
         let data = [0u8; 16];
         let page = data.as_ptr() as usize & !0xFFF;
         assert!(!runs(page) && executable_ranges(page, page + 0x1000).is_empty());
+    }
+
+    #[test]
+    fn confirm_rearms_after_a_game_press_and_does_not_repeat_while_held() {
+        let mut previous = false;
+        // A press before entering the menu, then two distinct selections.
+        let frames = [true, true, false, false, true, true, true, false, true, false];
+        assert_eq!(
+            frames.map(|down| confirm_pressed(&mut previous, down)),
+            [true, false, false, false, true, false, false, false, true, false]
+        );
+        assert!(!previous);
     }
 
     #[test]
