@@ -23,6 +23,8 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 //!
+//! Homestead goes first, and the others wait until it has found the game ([`homestead`]; `TEQUILA_HOMESTEAD_START=0` turns that off).
+//!
 //! With a mod loaded, our changes to how the engine's threads wait and wake are left out ([`JOB_HOOKS`]): most `.asi` mods clash with them, as Tequila's
 //! testers found (0.4.3). `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them, and so does a switch of theirs that the player sets for that one;
 //! `LARP_MODS_DISABLE_JOB_HOOKS=<name>,..` leaves out only those, to find the one that clashes.
@@ -35,6 +37,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod homestead;
 mod host_name;
 
 /// Those that were loaded, by their files' names, and those left to a plugin host.
@@ -481,7 +484,8 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, mut load: impl FnMut(
 /// Loads the mods of the mods folders `dirs` ([`load_folders`]), then reports
 /// the disabled ones and the counts. An `all-off.txt` in any of the folders
 /// turns all of them off. Folders that are missing or empty report nothing.
-fn load_from(dirs: &[PathBuf], load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+/// `homestead_first`: it is before all others of the first folder, whatever that one's load order says.
+fn load_from(dirs: &[PathBuf], homestead_first: bool, load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
         event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
         return;
@@ -492,7 +496,10 @@ fn load_from(dirs: &[PathBuf], load: impl FnMut(&Path) -> Result<(), u32>, mut e
         }
         Vec::new()
     });
-    let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
+    let mut folders: Vec<_> = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
+    if let Some((order, _)) = folders.first_mut().filter(|_| homestead_first) {
+        homestead::first(order);
+    }
     let (mut loaded, mut failed, mut left, mut disabled) = (0, 0, 0, 0);
     load_folders(folders, load, |e| {
         match e {
@@ -614,6 +621,20 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
             add_dll_dir(dir);
         }
     }
+    let mut homestead = homestead::layout(program.as_deref(), &dirs).filter(|_| compat);
+    if homestead.is_some() && std::env::var("TEQUILA_HOMESTEAD_START").is_ok_and(|v| asks_off(&v)) {
+        tracing::info!("mods: Homestead is loaded in its turn, and nobody waits for it (TEQUILA_HOMESTEAD_START=0)");
+        homestead = None;
+    }
+    if let Some(layout) = homestead {
+        tracing::info!(
+            ?layout,
+            "mods: Homestead goes first, whatever load-order.txt says (the file stays as it is), and the other mods wait until it has found the game, 3 s at \
+             most; TEQUILA_HOMESTEAD_START=0 turns this off"
+        );
+    }
+    let bridge = homestead == Some(homestead::Layout::Bridge);
+    let compat_path = compat_path && !bridge;
     let (mut loaded, vise_proxy_loaded) = match program.as_deref() {
         Some(prog) => load_root_proxies(prog, compat, compat_path),
         None => (Vec::new(), false),
@@ -623,13 +644,16 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
 
     let has_mod_files = compat && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| !f.is_empty()));
     let base = process_base();
-    let vise_present = if compat && base != 0 {
+    let vise_present = if bridge {
+        // (The loader in the mods folder starts it. Ours would be a second host.)
+        true
+    } else if compat && base != 0 {
         vise_handoff(base, root_dir.as_deref(), vise_proxy_loaded)
     } else {
         vise_proxy_loaded
     };
     let mut _pe_size_guard = None;
-    if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), vise_present) {
+    if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref().or(bridge.then_some("1")), vise_present) {
         let mapped_size = mapped_image_size(base).and_then(|s| u32::try_from(s).ok());
         match patch_pe_header_compat(base, original_size_of_image, original_entry_rva) {
             Ok(()) => {
@@ -647,6 +671,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     }
 
     let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
+    let mut start = homestead.map(|_| homestead::Start::before(&dirs[0]));
     let load_one = |path: &Path| -> Result<(), u32> {
         let outside_native = match (program.as_deref(), path.parent()) {
             (Some(prog), Some(parent)) => !parent.starts_with(prog),
@@ -657,9 +682,23 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         } else {
             None
         };
-        load_library_ex(path, compat)
+        let result = load_library_ex(path, compat);
+        if homestead::is(path)
+            && let Some(start) = start.take()
+        {
+            // (As it was before: what it does on its own thread it does without this.)
+            drop(_path_guard);
+            if result.is_ok() {
+                start.wait();
+            }
+            if bridge {
+                // (The header is for Homestead only: VISE and what builds on it want the program as it is mapped.)
+                drop(_pe_size_guard.take());
+            }
+        }
+        result
     };
-    load_from(&dirs, load_one, |event| {
+    load_from(&dirs, homestead.is_some(), load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
             loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
             notify_external_input_mod(path);
@@ -887,17 +926,17 @@ mod tests {
     }
 
     /// A temporary folder, removed when dropped.
-    struct Temp(PathBuf);
+    pub(super) struct Temp(pub(super) PathBuf);
 
     impl Temp {
-        fn new(test: &str) -> Self {
+        pub(super) fn new(test: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("tequila-mods-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Temp(dir)
         }
 
-        fn write(&self, name: &str, text: &str) -> PathBuf {
+        pub(super) fn write(&self, name: &str, text: &str) -> PathBuf {
             let path = self.0.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, text).unwrap();
@@ -914,7 +953,7 @@ mod tests {
     fn from(dirs: &[&Path], fail: &[&str]) -> Vec<ModEvent> {
         let dirs: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
         let mut events = Vec::new();
-        load_from(&dirs, |p| if fail.iter().any(|f| p.ends_with(f)) { Err(193) } else { Ok(()) }, |e| events.push(e));
+        load_from(&dirs, false, |p| if fail.iter().any(|f| p.ends_with(f)) { Err(193) } else { Ok(()) }, |e| events.push(e));
         events
     }
 
@@ -947,6 +986,26 @@ mod tests {
                 ModEvent::Summary { loaded: 2, failed: 1, disabled: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn homestead_goes_before_the_saved_order_of_its_own_folder_only() {
+        let temp = Temp::new("homestead-order");
+        for name in ["one/a.dll", "one/b.dll", "one/Homestead.dll", "two/0.dll", "two/homestead.dll"] {
+            temp.write(name, "");
+        }
+        let file = temp.write("one/load-order.txt", "b.dll\na.dll\nhomestead.dll\n");
+        let dirs = ["one", "two"].map(|dir| temp.0.join(dir));
+        let loaded = |homestead_first| {
+            let mut names = Vec::new();
+            load_from(&dirs, homestead_first, |_| Ok(()), |e| if let ModEvent::Loaded(p) = e { names.push(p.file_name().unwrap().to_str().unwrap().to_owned()) });
+            names
+        };
+        assert_eq!(loaded(false), ["b.dll", "a.dll", "Homestead.dll", "0.dll"]);
+        assert_eq!(loaded(true), ["Homestead.dll", "b.dll", "a.dll", "0.dll"]);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "b.dll\na.dll\nhomestead.dll\n");
+        // It failed: the others are loaded all the same.
+        assert_eq!(from(&[&dirs[0]], &["Homestead.dll"]).iter().filter(|e| matches!(e, ModEvent::Loaded(_))).count(), 2);
     }
 
     #[test]
