@@ -5,9 +5,9 @@
 //! Memory counter knows better.
 //!
 //! Adapted from Darner (trustno1-coder, GPL-3.0-or-later), commits dadeba34 and 8217d0a5.
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::LUID;
 use windows_sys::Win32::System::Performance::*;
@@ -16,15 +16,61 @@ use super::card;
 
 /// How often the counters are read.
 const EVERY: Duration = Duration::from_secs(3);
+/// A missed reading must not count toward the time spent waiting for steady headroom.
+const FRESH_FOR: Duration = EVERY.saturating_mul(2);
 
 /// Less than this is not spoken of: the two answers it is the difference of are not from the same moment.
 pub(crate) const WORTH_A_WORD: u64 = 64 << 20;
 
-static BYTES: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy)]
+pub(super) struct Sample {
+    pub(super) bytes: u64,
+    pub(super) at: Instant,
+    pub(super) valid_since: Instant,
+}
 
-/// Bytes of ours that count as the card's and lie outside, when that was looked at last.
+impl Sample {
+    pub(super) fn fresh(self, now: Instant) -> bool {
+        now.checked_duration_since(self.at).is_some_and(|age| age <= FRESH_FOR)
+    }
+}
+
+static LAST: Mutex<Option<Sample>> = Mutex::new(None);
+/// What the last reading that came to anything said, however long ago that was.
+static KNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh estimate, or no estimate yet (or any more).
+pub(super) fn sample() -> Option<Sample> {
+    let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.filter(|s| s.fresh(Instant::now()))
+}
+
+/// To be shown: an unavailable estimate is not shown as a positive amount. What decides by it takes [`known`].
 pub(crate) fn bytes() -> u64 {
-    BYTES.load(Relaxed)
+    sample().map_or(0, |s| s.bytes)
+}
+
+/// To decide by where more of the card's memory is taken: a reading that failed or is overdue does not say that Windows brought anything back, so the
+/// last one holds until there is another. (Before the first: nothing, as where nobody can tell.)
+pub(super) fn known() -> u64 {
+    KNOWN.load(Relaxed)
+}
+
+/// Takes a reading (`None`: it failed) for all who ask.
+fn publish(last: &Mutex<Option<Sample>>, known: &AtomicU64, at: Instant, bytes: Option<u64>) {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    *last = updated(*last, at, bytes);
+    if let Some(bytes) = bytes {
+        known.store(bytes, Relaxed);
+    }
+}
+
+fn updated(last: Option<Sample>, at: Instant, bytes: Option<u64>) -> Option<Sample> {
+    Some(Sample {
+        bytes: bytes?,
+        at,
+        valid_since: last.filter(|s| s.fresh(at)).map_or(at, |s| s.valid_since),
+    })
 }
 
 /// Looks at it from now on, on a thread of its own: Windows takes its time with its counters. (Wine has none of them.)
@@ -44,8 +90,14 @@ fn watch(luid: LUID) {
         if counter.is_none() {
             counter = Counter::of(luid);
         }
-        let Some((shared, [_, _, beside])) = counter.as_ref().and_then(Counter::read).zip(card::memory()) else { continue };
-        BYTES.store(outside(shared, beside, &mut usual), Relaxed);
+        let at = Instant::now();
+        let shared = counter.as_ref().and_then(Counter::read);
+        if shared.is_none() {
+            // A failed query can no longer make progress: try opening a fresh one next time.
+            counter = None;
+        }
+        let bytes = shared.zip(card::memory()).map(|(shared, [_, _, beside])| outside(shared, beside, &mut usual));
+        publish(&LAST, &KNOWN, at, bytes);
     }
 }
 
@@ -90,9 +142,13 @@ impl Counter {
             let good = PdhCollectQueryData(self.query) == 0
                 && PdhGetFormattedCounterValue(self.counter, PDH_FMT_LARGE, std::ptr::null_mut(), &mut value) == 0
                 && value.CStatus <= 1;
-            good.then(|| value.Anonymous.largeValue.max(0) as u64)
+            good.then(|| counter_bytes(value.Anonymous.largeValue)).flatten()
         }
     }
+}
+
+fn counter_bytes(value: i64) -> Option<u64> {
+    u64::try_from(value).ok()
 }
 
 impl Drop for Counter {
@@ -114,6 +170,50 @@ mod tests {
         let mut usual = None;
         let seen = [(1748, 1720), (1717, 1689), (2607, 1745), (1773, 1745)].map(|(shared, beside)| outside(shared, beside, &mut usual));
         assert_eq!(seen, [0, 0, 834, 0]);
+    }
+
+    #[test]
+    fn a_reading_expires_after_two_periods_and_failure_breaks_continuity() {
+        let start = Instant::now();
+        let first = updated(None, start, Some(100)).unwrap();
+        assert!(first.fresh(start + FRESH_FOR));
+        assert!(!first.fresh(start + FRESH_FOR + Duration::from_millis(1)));
+        let later = start + EVERY;
+        let next = updated(Some(first), later, Some(120)).unwrap();
+        assert_eq!(next.valid_since, start);
+        assert_eq!(next.bytes, 120);
+        assert!(updated(Some(next), later + EVERY, None).is_none());
+        let retry = updated(None, later + EVERY * 2, Some(130)).unwrap();
+        assert_eq!(retry.valid_since, later + EVERY * 2);
+        let expired = later + FRESH_FOR + Duration::from_millis(1);
+        let after_gap = updated(Some(next), expired, Some(140)).unwrap();
+        assert_eq!(after_gap.valid_since, expired);
+    }
+
+    #[test]
+    fn a_failed_reading_leaves_what_was_known() {
+        let (last, known, start) = (Mutex::new(None), AtomicU64::new(0), Instant::now());
+        let away = 2 * WORTH_A_WORD;
+        publish(&last, &known, start, Some(away));
+        assert_eq!(known.load(Relaxed), away);
+        // No sample any more, but nobody said that it is back on the card.
+        publish(&last, &known, start + EVERY, None);
+        assert!(last.lock().unwrap().is_none());
+        assert_eq!(known.load(Relaxed), away);
+        // An overdue one likewise.
+        publish(&last, &known, start + EVERY * 2, Some(away));
+        assert!(!last.lock().unwrap().unwrap().fresh(start + EVERY * 9));
+        assert_eq!(known.load(Relaxed), away);
+        // Only a reading that says so ends it.
+        publish(&last, &known, start + EVERY * 10, Some(0));
+        assert_eq!(known.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_negative_counter_is_not_a_zero_reading() {
+        assert_eq!(counter_bytes(-1), None);
+        assert_eq!(counter_bytes(0), Some(0));
+        assert_eq!(counter_bytes(123), Some(123));
     }
 
     #[test]

@@ -1861,7 +1861,7 @@ impl Space {
 
     /// The pressure as far as it says what is kept ready ([`stock_pressure`]).
     fn stock_pressure(&self) -> Pressure {
-        stock_pressure(self.burst_stock, limit::pressure(), capacity(), card::seen(), super::strayed::bytes())
+        stock_pressure(self.burst_stock, limit::pressure(), capacity(), card::seen(), super::strayed::known())
     }
 
     /// The pressure as far as it says where new buffers go.
@@ -1880,7 +1880,7 @@ impl Space {
     pub(crate) fn frame(&self) {
         // (While Windows puts some of ours away, no more of it belongs on the card.)
         self.local_room.look(Instant::now(), capacity(), self.bytes_on_card(), || {
-            card::memory_used().filter(|_| super::strayed::bytes() < super::strayed::WORTH_A_WORD)
+            card::memory_used().filter(|_| super::strayed::known() < super::strayed::WORTH_A_WORD)
         });
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut b = self.lock();

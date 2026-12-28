@@ -64,7 +64,7 @@ fn six() -> bool {
     super::card::get().is_some_and(|card| SIX_CARDS.contains(&card.memory))
         && trims().tune_6gb
         && !*WINE.get_or_init(crate::panels::f1::base::rig::on_wine)
-        && calm(super::strayed::bytes(), BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64, &UNTIL)
+        && calm(super::strayed::known(), BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64, &UNTIL)
 }
 
 /// Of `bytes` that Windows gives, what counts as the whole on such a card (`six`), and on any other.
