@@ -56,6 +56,7 @@ mod record_guard;
 mod record_room;
 mod repairguard;
 pub mod shapes;
+mod slots;
 mod small;
 mod spins;
 mod split;
