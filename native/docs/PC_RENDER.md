@@ -386,6 +386,16 @@ only samples them, and they are far more than anything else. As soon as there is
 gives its textures back and they come again into the card. 2 GiB of the PC's memory stay free. The log's line of the files' textures ends with
 "N MiB of heaps beside the card". What it costs in frames is not measured.
 
+The engine's buffers are another matter (`space.rs`, `LocalRoom`). On a card of 8 GiB or less, new heaps for them go into the PC's memory only when the
+card has no room that is safe to take: the card reads a buffer outside over the bus in every frame that draws with it, and the buffer stays outside until
+the engine lets it go, long after there is room again. What has to be left under the card's limit, with all heaps counted that were made since the last
+look, is what the card lost within five seconds at the most in the last minute (`limit.rs`, `Falls`: by what the game took and by what Windows took back
+of what it gives): between 384 and 768 MiB, and 768 while loading, for 15 seconds after, and after memory was refused or moved out by Windows. While either
+of the last two lasts there is no room at all. A card of 6 GB always keeps 512 MiB of the 5.5 GiB it counts as, which is just below what Windows gives it.
+While there is room, heaps and copy destinations are made ahead though the card is short, so that the recording threads need not make them.
+`LARP_PC_SPACE_SPILL_UNDER_MB` is a fixed number in its place (from 1536 on: outside whenever the card is short; on a card of 6 GB no less than 512),
+`LARP_PC_SPACE_SPILL=0`: never. The log's line of the space says how much is outside, and how much is to be left.
+
 ## Views
 
 `views.rs`. The engine names a view by its number in one heap of its own; slot `n` of the card's heap is view `n`, written when the engine writes
