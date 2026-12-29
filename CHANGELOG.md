@@ -1,6 +1,6 @@
 # Changelog — Tequila
 
-## v0.8.3-rc1-exp (2026-12-29) — Experimental Build (v0.8.3-rc1 + 7 Experimental GPU/VRAM/CPU PRs)
+## v0.8.3-rc1.exp (2026-12-29) — Experimental Build (v0.8.3-rc1 + 7 Experimental GPU/VRAM/CPU PRs)
 
 Includes everything in **v0.8.3-rc1**, plus 7 experimental Native PRs (rebased and hardened for testing):
 - **#304 — FSR Frame Generation pacing & overlap:** fixed cutscene/pause flush ordering and lock-across-Present hazard.
