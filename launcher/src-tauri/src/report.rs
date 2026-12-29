@@ -242,14 +242,53 @@ impl Files {
 /// Lets go of the oldest reports.
 fn tidy(folder: &Path) {
     let mut old = pcinfo::files(folder, is_report);
+    old.sort_by(|a, b| changed(a).unwrap_or(0).cmp(&changed(b).unwrap_or(0)).then_with(|| a.cmp(b)));
     old.truncate(old.len().saturating_sub(MOST_REPORTS));
     for path in old {
         let _ = fs::remove_file(path);
     }
 }
 
+fn report_version(version: &str) -> String {
+    let clean: String = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        .collect();
+    if clean.is_empty() || clean.contains("..") || clean.starts_with('.') || clean.ends_with('.') {
+        String::new()
+    } else {
+        clean
+    }
+}
+
+fn report_name(version: &str, stamp: &str) -> String {
+    let ver = report_version(version);
+    if ver.is_empty() {
+        format!("{PREFIX}{stamp}.zip")
+    } else {
+        format!("tequila-v{ver}-report-{stamp}.zip")
+    }
+}
+
+fn is_stamp(rest: &str) -> bool {
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
 fn is_report(name: &str) -> bool {
-    name.strip_prefix(PREFIX).and_then(|rest| rest.strip_suffix(".zip")).is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+    let Some(stem) = name.strip_suffix(".zip") else { return false };
+    if let Some(stamp) = stem.strip_prefix(PREFIX) {
+        return is_stamp(stamp);
+    }
+    let Some(rest) = stem.strip_prefix("tequila-v") else { return false };
+    let Some((ver, stamp)) = rest.split_once("-report-") else { return false };
+    !ver.is_empty()
+        && !ver.contains("..")
+        && !ver.starts_with('.')
+        && !ver.ends_with('.')
+        && ver.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && is_stamp(stamp)
 }
 
 /// The report `name` in the launcher's folder, for showing or copying it.
@@ -371,7 +410,7 @@ pub fn make(request: &Request) -> Result<Report> {
     let folder = folder(request.base);
     fs::create_dir_all(&folder).context("Creating the folder for reports")?;
     let stamp: String = sessions::stamp(time).replace('T', "-").chars().filter(|c| c.is_ascii_digit() || *c == '-').collect();
-    let name = format!("{PREFIX}{stamp}.zip");
+    let name = report_name(updater::CURRENT_VERSION, &stamp);
     let path = folder.join(&name);
     files.zip(&path)?;
     tidy(&folder);
@@ -640,7 +679,17 @@ mod tests {
         tidy(&reports);
         assert_eq!(fs::read_dir(&reports).unwrap().count(), MOST_REPORTS + 1);
         assert!(path_of(temp.path(), "tequila-report-20261226-100024.zip").is_ok());
-        for name in ["mine.zip", "tequila-report-20261226-100010.zip", r"..\..\x.zip", r"tequila-report-..\x.zip"] {
+        assert_eq!(report_name("0.8.3-rc1", "2026-12-29-071712"), "tequila-v0.8.3-rc1-report-2026-12-29-071712.zip");
+        assert!(is_report("tequila-v0.8.3-rc1-report-2026-12-29-071712.zip"));
+        assert!(is_report("tequila-v0.8.3-rc1-exp-report-2026-12-29-071712.zip"));
+        for name in [
+            "mine.zip",
+            "tequila-report-20261226-100010.zip",
+            r"..\..\x.zip",
+            r"tequila-report-..\x.zip",
+            "tequila-v..-report-20261226-100024.zip",
+            r"tequila-v0.8.3\..-report-20261226-100024.zip",
+        ] {
             assert!(path_of(temp.path(), name).is_err(), "{name}");
         }
     }
