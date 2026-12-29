@@ -218,6 +218,59 @@ fn pressure_trims_idle_neural_copies_but_never_active_generation() {
     assert_eq!(Arc::strong_count(&copies), 1);
 }
 
+/// A cutscene begins (or it is switched off) while a frame's own picture and the whole next frame still wait: both are shown, in order, and nothing is
+/// left that would be looked for among the pictures of a later frame, which has no generated ones.
+#[test]
+fn a_pause_shows_what_still_waits_and_leaves_nothing_behind() {
+    let Some(gpu) = tests::presentation_test_gpu() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(tests::Never), tests::hidden, |_| Vec::new()).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let scene = 0x100usize;
+    let _held = tests::texture(&gpu, &textures, scene, [64, 32], 28, |_, _| 0xff00_0000);
+    assert!(s.show(&[tests::plane(&scene, 0)], None).unwrap());
+    let canvas = present_canvas([64, 32], [64, 32], None, false);
+    let step = Duration::from_millis(10);
+    // How many of the frame's pictures were shown already, and whether the next frame waits behind it.
+    for (each, gone, next) in [(2, 1, true), (3, 0, true), (3, 4, true), (1, 0, false)] {
+        let frame = |s: &State, each: u32, number| {
+            let texture = |flags| generate::texture(&s.device, &generate::plain([64, 32], DXGI_FORMAT_R8G8B8A8_UNORM, flags)).unwrap();
+            let pictures = Arc::new(Pictures {
+                real: texture(D3D12_RESOURCE_FLAG_NONE),
+                generated: (0..each).map(|_| texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).collect(),
+                over: None,
+                of: ([64, 32], DXGI_FORMAT_R8G8B8A8_UNORM, each, None),
+            });
+            Frame { pictures, set: 0, canvas, bright: false, over_bright: false, begun: false, panes: Vec::new(), number, marked: None }
+        };
+        let now = Instant::now();
+        s.generated.each = each;
+        s.generated.pace = Default::default();
+        s.generated.pace.frame(now);
+        s.generated.pace.frame(now + step * (each + 1));
+        s.generated.pace.patient = true;
+        s.generated.frame = Some(frame(&s, each, 1));
+        s.generated.pace.later(now, each);
+        for k in 0..gone {
+            assert!(s.generated.pace.due(now + step * k).is_some());
+        }
+        s.generated.next = next.then(|| Next { frame: frame(&s, each, 2), behind: Vec::new(), each });
+        let sent = s.air.n;
+        // What a cutscene comes to as well: none are made.
+        assert_eq!(s.each((0, Generator::Fsr)), Ok(0));
+        let g = &s.generated;
+        assert!(g.next.is_none() && g.frame.is_none() && g.pace.next().is_none() && !g.pace.patient, "{each} {gone}");
+        assert_eq!(s.air.n - sent, u64::from(gone <= each) + u64::from(next), "every engine's picture is shown once");
+        // Neural rendering alone has a frame without generated pictures: one that is asked for all the same is left out.
+        s.generated.frame = Some(frame(&s, 0, 3));
+        assert!(s.draws(One::Generated(1)).unwrap().is_none());
+        s.generated.frame = None;
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// What the engine shows, for [`State::generates`].
 pub(super) struct Engines<'a> {
     pub(super) picture: &'a Arc<Tex>,
@@ -238,10 +291,9 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
         let mut s = lock(&screen);
         if s.generated.pace.next().is_none()
             && let Some(next) = s.generated.next.take()
-            && let Err(why) = s.begins_to_show(next)
         {
-            s.generated.pace.over();
-            note(&mut s.whys, format!("a generated frame: {why}"));
+            // (Its first picture is presented below as any other, without the window's lock.)
+            s.waits_to_show(next);
         }
         let done = s.air.done(s.windows());
         let now = Instant::now();
@@ -349,13 +401,15 @@ impl Ready {
 }
 
 impl State {
-    /// How many are made to each frame from here on; what changes is said, and what is not needed any more goes.
-    fn each(&mut self, (count, who): (u32, Generator)) -> u32 {
+    /// How many are made to each frame from here on; what changes is said, and what is not needed any more goes. Where none are made any more (off, or a
+    /// cutscene plays) what still waits is shown first: its pictures go.
+    fn each(&mut self, (count, who): (u32, Generator)) -> Result<u32, String> {
         generate::sweep();
         let wanted = generate::wanted_by((count, who));
         // (Intel's come from the window's own buffers, and DLSS's where those are Streamline's: nothing of this is at work.)
         let elsewhere = who == Generator::Xess || who == Generator::Dlss && self.chain.as_ref().is_some_and(|c| c.streamline.is_some());
         let each = if elsewhere { 0 } else { wanted.clone().unwrap_or(0) };
+        let shown = if each == 0 && self.generated.each != 0 { self.empties() } else { Ok(()) };
         let g = &mut self.generated;
         let now = (count, who, wanted);
         if g.told.as_ref() != Some(&now) {
@@ -380,7 +434,15 @@ impl State {
                 generate::let_go();
             }
         }
-        each
+        shown.map(|()| each)
+    }
+
+    /// Every engine's picture that still waits is shown, in order, and nothing waits afterwards, whatever became of them.
+    fn empties(&mut self) -> Result<(), String> {
+        let shown = self.catch_up();
+        self.generated.pace.over();
+        self.generated.next = None;
+        shown
     }
 
     /// The thread that shows them, once there are any.
@@ -433,21 +495,28 @@ impl State {
 
     /// The first of its pictures is shown, now or a little later, and the others wait.
     fn begins_to_show(&mut self, next: Next) -> Result<(), String> {
-        let Next { frame, behind, each } = next;
         let now = Instant::now();
+        let each = next.each;
+        if !self.generated.pace.waits(now, each).is_zero() {
+            self.waits_to_show(next);
+            return Ok(());
+        }
+        self.generated.frame = Some(next.frame);
+        self.generated.behind.extend(next.behind);
+        self.put(One::Generated(0))?;
+        self.generated.pace.plan(now, each, self.air.n);
+        Ok(())
+    }
+
+    /// All of its pictures wait for the thread that shows them, the first for no time at all if it is due.
+    fn waits_to_show(&mut self, next: Next) {
+        let Next { mut frame, behind, each } = next;
+        let now = Instant::now();
+        frame.marked = frame.marked.or_else(|| Some(reflex::submitted()));
         self.generated.frame = Some(frame);
         self.generated.behind.extend(behind);
         let waits = self.generated.pace.waits(now, each);
-        if waits.is_zero() {
-            self.put(One::Generated(0))?;
-            self.generated.pace.plan(now, each, self.air.n);
-        } else {
-            if let Some(frame) = &mut self.generated.frame {
-                frame.marked = frame.marked.or_else(|| Some(reflex::submitted()));
-            }
-            self.generated.pace.later(now + waits, each);
-        }
-        Ok(())
+        self.generated.pace.later(now + waits, each);
     }
 
     /// Whether what is made of the engine's frames for `request` is made beside the next one, as far as is known.
@@ -472,7 +541,7 @@ impl State {
     /// Makes the pictures between the last frame and this one, and begins to show them. `false`: the frame is shown as it is. `plain`: it has to be.
     /// `ended`: whose queue for the end of a frame has this one's, beside the next: it is taken if that is over here.
     pub(super) fn generates(&mut self, of: &Engines, plain: bool, request: (u32, Generator), ended: &mut Option<&Submission>) -> Result<bool, String> {
-        let each = self.each(request);
+        let each = self.each(request)?;
         if each == 0 {
             return self.works_beside(of, plain, ended);
         }
@@ -782,7 +851,11 @@ impl State {
         let chain = self.chain.as_ref().ok_or("there is no window")?;
         let pictures = &frame.pictures;
         let texture = match one {
-            One::Generated(i) => &pictures.generated[i],
+            // (One that is not this frame's has nothing to show.)
+            One::Generated(i) => match pictures.generated.get(i) {
+                Some(texture) => texture,
+                None => return Ok(None),
+            },
             One::Real => &pictures.real,
         };
         let (whose, set) = (self.windows(), frame.set);

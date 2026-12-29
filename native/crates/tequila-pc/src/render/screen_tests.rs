@@ -28,7 +28,7 @@ impl Shots for Every {
     }
 }
 
-struct Never;
+pub(super) struct Never;
 
 impl Shots for Never {
     fn wants(&self, _: u64) -> bool {
@@ -204,7 +204,7 @@ fn an_unsubmitted_present_frame_recovers_after_a_draw_or_readback_failure() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
-fn hidden([width, height]: [u32; 2]) -> Option<usize> {
+pub(super) fn hidden([width, height]: [u32; 2]) -> Option<usize> {
     // SAFETY: a plain creation, with a class of the system's.
     unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, width as i32, height as i32, None, None, None, None) }
         .ok()
@@ -212,7 +212,7 @@ fn hidden([width, height]: [u32; 2]) -> Option<usize> {
 }
 
 /// A texture of the engine's object `object` with these texels of four bytes.
-fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) -> Arc<Tex> {
+pub(super) fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) -> Arc<Tex> {
     let tex = all.of(object, &[3, 0, 0, 0, width, 0, height, 1 | 1 << 16, format, 1, 0, 0, 5, 0]).unwrap();
     fill(gpu, &tex.resource, [width, height], format, texel);
     tex
@@ -270,7 +270,7 @@ fn panel(at: [u32; 2], size: [u32; 2], n: u32) -> Pane {
     Pane { at, size, texels }
 }
 
-fn plane(object: &usize, colours: u32) -> Plane {
+pub(super) fn plane(object: &usize, colours: u32) -> Plane {
     Plane { token: 0, count: 1, resources: object, part: [0; 2], colours, rest: [0; 7] }
 }
 
