@@ -352,8 +352,8 @@ fn how_rough_a_surface_may_be_for_raw_rays() {
         let (rough, why) = rough_from(Some(wrong));
         assert!(rough == ROUGH && why.is_some_and(|why| why.contains("LARP_RR_RAW_ROUGH")), "{wrong}");
     }
-    // (What it is for lies below it.)
-    assert!(ROUGH > 0.0 && ROUGH < 1.0);
+    // Opt-in by default so Max Ray Tracing does not leave rough surfaces un-denoised.
+    assert_eq!(ROUGH, 1.0);
 }
 
 #[test]
@@ -366,8 +366,8 @@ fn how_many_alike_a_pixel_needs_for_raw_rays() {
         let (alike, why) = alike_from(Some(wrong));
         assert!(alike == ALIKE && why.is_some_and(|why| why.contains("LARP_RR_RAW_ALIKE")), "{wrong}");
     }
-    // (The edge of a wall keeps its raw rays.)
-    assert!(ALIKE > 0 && ALIKE < 45);
+    // Opt-in by default so thin/rough surfaces are not left un-denoised.
+    assert_eq!(ALIKE, 0);
 }
 
 #[test]
@@ -388,7 +388,7 @@ fn rough_surfaces_keep_the_engines_own() {
     }
     let frame = buffer(&gpu, &frame);
     let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
-    for (rough, right_kept) in [(ROUGH, true), (0.9, false), (1.0, false)] {
+    for (rough, right_kept) in [(0.35, true), (0.9, false), (1.0, false)] {
         let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
         let what = Energy {
             reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
@@ -433,7 +433,7 @@ fn small_things_keep_the_engines_own() {
     }
     let frame = buffer(&gpu, &frame);
     let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
-    for (alike, thin_kept) in [(ALIKE, true), (0, false)] {
+    for (alike, thin_kept) in [(20, true), (0, false)] {
         let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
         let what = Energy {
             reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],

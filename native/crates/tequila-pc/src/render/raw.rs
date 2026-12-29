@@ -76,12 +76,12 @@ pub(super) fn wanted() -> bool {
     decided().0
 }
 
-/// How rough a surface may be and still have its raw rays: the rougher ones keep what the engine's own passes made of them. One raw ray a pixel on
-/// brushed metal or rough paint is more noise than Ray Reconstruction smooths away, and those turn grainy; water, glass, wet roads and polished cars,
-/// which are what it is for, lie well below.
-const ROUGH: f32 = 0.35;
+/// How rough a surface may be and still have its raw rays (1.0: all surfaces).
+/// Off by default because Max Ray Tracing turns off the engine's own reflection smoother and temporal accumulation,
+/// so skipping rough surfaces leaves un-denoised boiling reflections on rough leather/paint; opt in with `LARP_RR_RAW_ROUGH`.
+const ROUGH: f32 = 1.0;
 
-/// `LARP_RR_RAW_ROUGH`: a roughness between 0 and 1 (none: [`ROUGH`]); `1`, `all` or `off` give every surface its raw rays, as before. And what is to
+/// `LARP_RR_RAW_ROUGH`: a roughness between 0 and 1 (default: off / `1.0`, every surface gets its raw rays); `1`, `all` or `off` disable the cutoff. And what is to
 /// be said of it.
 fn rough_from(said: Option<&str>) -> (f32, Option<String>) {
     let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else { return (ROUGH, None) };
@@ -95,11 +95,11 @@ fn rough_from(said: Option<&str>) -> (f32, Option<String>) {
     }
 }
 
-/// How many of the 81 pixels around one (itself among them) must face and shine as it does for its raw rays: fewer, and it is a small or thin thing that
-/// keeps the engine's own. A door handle or a hinge has a few, the corner of a wall 25, its edge 45.
-const ALIKE: u32 = 20;
+/// How many of the 81 pixels around one (itself among them) must face and shine as it does for its raw rays (0: off by default).
+/// Opt in with `LARP_RR_RAW_ALIKE` (e.g. `20`).
+const ALIKE: u32 = 0;
 
-/// `LARP_RR_RAW_ALIKE`: 0 to 81 (none: [`ALIKE`]); 0 or `off` give small things their raw rays, as before. And what is to be said of it.
+/// `LARP_RR_RAW_ALIKE`: 0 to 81 (default: `0` / off, every surface gets its raw rays); 0 or `off` disable the cutoff. And what is to be said of it.
 fn alike_from(said: Option<&str>) -> (u32, Option<String>) {
     let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else { return (ALIKE, None) };
     if said == "off" {
