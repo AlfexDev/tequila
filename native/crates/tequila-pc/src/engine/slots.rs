@@ -65,12 +65,12 @@ thread_local! {
     static ASYNC: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `LARP_PC_TRACK_SLOTS=0`: the title's twelve are all there is.
+/// `LARP_PC_TRACK_SLOTS=1`: asked for. Else the title's twelve are all there is.
 pub(super) fn wanted() -> bool {
-    super::enabled("LARP_PC_TRACK_SLOTS")
+    larp_core::switch::on("LARP_PC_TRACK_SLOTS")
 }
 
-/// Whether contexts for asynchronous compute get slots of ours.
+/// Whether contexts for asynchronous compute get slots of ours. (No longer once one did not.)
 pub(super) fn placed() -> bool {
     PLACED.load(Ordering::Acquire)
 }
@@ -104,16 +104,22 @@ static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// In place of the title's taking of a slot: one of ours for a context made inside [`making_async`], the title's own for every other.
 extern "system" fn take(context: usize) {
     if ASYNC.with(Cell::get) {
-        let slot = FIRST + GIVEN.fetch_add(1, Ordering::AcqRel);
-        assert!(slot < SLOTS, "track slots: more contexts for asynchronous compute than the records have room for");
-        // SAFETY: the context the title is constructing: the field the function this stands in for writes.
-        unsafe { ((context + SLOT_AT) as *mut u32).write(slot) };
-        tracing::info!("track slots: {slot} for a context of asynchronous compute");
-        return;
+        if let Some(slot) = next(&GIVEN) {
+            // SAFETY: the context the title is constructing: the field the function this stands in for writes.
+            unsafe { ((context + SLOT_AT) as *mut u32).write(slot) };
+            tracing::info!("track slots: {slot} for a context of asynchronous compute");
+            return;
+        }
+        // (The records have no room for more: one of the title's, which `making_async` then finds.)
     }
     // SAFETY: the function the call named, with its argument.
     let title: extern "system" fn(usize) = unsafe { std::mem::transmute(BASE.load(Ordering::Acquire) + TAKE_RVA) };
     title(context)
+}
+
+/// The next slot of ours, if the records have room for one more.
+fn next(given: &AtomicU32) -> Option<u32> {
+    given.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < SLOTS - FIRST).then_some(n + 1)).ok().map(|n| FIRST + n)
 }
 
 /// The entries of the slots of ours in a record of `count` subresources: from, to.
@@ -129,7 +135,13 @@ extern "system" fn first_states(texture: usize, state: u32) {
         let title: extern "system" fn(usize, u32) = std::mem::transmute(FIRST_STATES.load(Ordering::Acquire));
         title(texture, state);
         let number = usize::from(((texture + 0x12) as *const u16).read());
+        if number == 0 {
+            return;
+        }
         let record = ((((BASE.load(Ordering::Acquire) + RECORDS) as *const usize).read() + number * 8 - 8) as *const usize).read();
+        if record == 0 {
+            return;
+        }
         let count = usize::from(((record + 0x80) as *const u16).read());
         if count == 0 {
             return;
@@ -143,7 +155,9 @@ extern "system" fn first_states(texture: usize, state: u32) {
     }
 }
 
-/// Runs the title's maker of a context for asynchronous compute, so that the context it constructs gets a slot of ours.
+/// Runs the title's maker of a context for asynchronous compute, so that the context it constructs gets a slot of ours. One that did not has one of the
+/// title's twelve, which is as good. But those run out with as many contexts as ours are for: from then on [`placed`] says no, and whoever makes them has
+/// to stop where the title's do.
 pub(super) fn making_async(make: impl FnOnce() -> usize) -> usize {
     if !placed() {
         return make();
@@ -152,14 +166,33 @@ pub(super) fn making_async(make: impl FnOnce() -> usize) -> usize {
     ASYNC.with(|a| a.set(true));
     let made = make();
     ASYNC.with(|a| a.set(false));
-    // A context that took its slot elsewhere has one of the title's twelve, and with more contexts than twelve that mask runs out.
-    assert!(made == 0 || GIVEN.load(Ordering::Acquire) == before + 1, "track slots: a context for asynchronous compute was not constructed inside its maker");
+    if strays(made, before, GIVEN.load(Ordering::Acquire)) {
+        PLACED.store(false, Ordering::Release);
+        tracing::warn!("track slots: a context for asynchronous compute has none of ours; no more are made than the title's twelve allow");
+    }
     made
+}
+
+/// Whether a context was made (`made`) that took none of ours, of which `before` and `after` were given.
+fn strays(made: usize, before: u32, after: u32) -> bool {
+    made != 0 && after != before.wrapping_add(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_that_run_out_and_contexts_without_one_end_nothing() {
+        let given = AtomicU32::new(0);
+        let all: Vec<_> = std::iter::from_fn(|| next(&given)).collect();
+        assert_eq!(all, (FIRST..SLOTS).collect::<Vec<_>>());
+        assert_eq!((next(&given), given.load(Ordering::Relaxed)), (None, SLOTS - FIRST), "none past the records' end, however often it is asked");
+        assert!(!strays(0x1000, 2, 3) && strays(0x1000, 2, 2));
+        assert!(!strays(0, 2, 2), "no context, no slot");
+        // Without slots of ours the maker runs as it is.
+        assert_eq!((placed(), making_async(|| 7)), (false, 7));
+    }
 
     #[test]
     fn arrays_lie_apart_and_patches_keep_their_length() {

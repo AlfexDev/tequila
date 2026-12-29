@@ -32,6 +32,7 @@ only; everything else is compared with what our list has.
 
 There is one main graphics context (`+0x75DEFE8` points at it) which other code of the engine borrows, one graphics and one compute context for each
 recording thread, and more for async compute: 11 in all, 9 without async compute. A recorder belongs to a context, not to a thread.
+(`LARP_PC_TRACK_SLOTS=1`, off by default: those for async compute have track slots of their own and there are up to six of them, `engine/slots.rs`.)
 
 Constants with nothing bound have a record of their own at `+0x75E7540` (views at `+0x75E7570` and `+0x75E7598`): an empty slot is named by
 these, never by nought.

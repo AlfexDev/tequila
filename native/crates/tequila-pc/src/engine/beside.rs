@@ -84,7 +84,9 @@ pub(super) struct Beside {
     sender: Sender,
     places: &'static [Place],
     /// How many contexts there are to lend, how many the engine was asked for so far, and those nobody has.
-    contexts: u32,
+    contexts: AtomicU32,
+    /// How many there can be with the title's track slots alone.
+    built: u32,
     asked: AtomicU32,
     free: Mutex<Vec<usize>>,
     /// The kinds of work that may; with several of these each has its stretch of frames ([`Self::stretch_ends`]).
@@ -153,7 +155,7 @@ unsafe fn put_at<T>(at: usize, value: T) {
 
 impl Beside {
     pub(super) fn contexts(&self) -> u32 {
-        self.contexts
+        self.contexts.load(Relaxed)
     }
 
     pub(super) fn free(&self) -> u32 {
@@ -485,7 +487,12 @@ extern "system" fn general_beside() -> u8 {
 /// there can be are made and kept to be lent.
 extern "system" fn make(descriptor: usize) -> usize {
     let Some(b) = BESIDE.get() else { return 0 };
-    if b.asked.fetch_add(1, Relaxed) >= b.contexts {
+    if b.asked.fetch_add(1, Relaxed) >= b.contexts() {
+        return 0;
+    }
+    // (One of those before got no track slot of ours: the title's have to do for the threads' own contexts, too. So those there are is all.)
+    if b.contexts() > b.built && !super::slots::placed() && b.free() >= b.built {
+        b.contexts.store(b.free(), Relaxed);
         return 0;
     }
     // SAFETY: the function the call was to, with its argument; then what it made, which nobody has yet.
@@ -584,7 +591,8 @@ pub(super) unsafe fn install(
         sender_at: base + table.sender,
         sender,
         places: &PLACES,
-        contexts,
+        contexts: AtomicU32::new(contexts),
+        built: left(table.contexts, threads, false),
         asked: AtomicU32::new(0),
         free: Mutex::default(),
         may,
@@ -640,7 +648,8 @@ pub(super) mod tests {
             sender_at: stays(sender),
             sender: FAKE,
             places: Box::leak(Box::new(places::<COUNT>())),
-            contexts: contexts.len() as u32,
+            contexts: AtomicU32::new(contexts.len() as u32),
+            built: contexts.len() as u32,
             asked: AtomicU32::new(0),
             free: Mutex::new(contexts),
             may: vec![table.all_kinds, 0x40],
