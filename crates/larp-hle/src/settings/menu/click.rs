@@ -85,7 +85,7 @@ pub(super) fn apply(s: &mut State, hit: overlay::MenuHit, press: Press) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::menu::{Menu, PICTURE_PAGE};
+    use crate::settings::menu::{INTERFACE_PAGE, Menu};
     use crate::settings::{Opt, file, parse};
     use larp_game::settings::{SETTINGS, Target};
 
@@ -98,12 +98,12 @@ mod tests {
             path: path.clone(),
             file: file::File::parse("[picture]\n"),
             opts: vec![Opt { def, wanted: saved, running: saved, queued: None, title: None, env: None }],
-            menu: Menu { open: true, page: PICTURE_PAGE, ..Menu::default() },
+            menu: Menu { open: true, page: INTERFACE_PAGE, ..Menu::default() },
             manager: None,
             live: false,
             applied: false,
         };
-        let row = super::super::on_page(&s, PICTURE_PAGE)
+        let row = super::super::on_page(&s, INTERFACE_PAGE)
             .iter()
             .position(|e| matches!(e, super::super::Entry::Saved(0)))
             .unwrap();
@@ -111,12 +111,12 @@ mod tests {
         assert!(apply(&mut s, overlay::MenuHit::Tab(2), Press::Left));
         assert_eq!(s.menu.page, 2);
         assert!(!apply(&mut s, overlay::MenuHit::Tab(2), Press::Left));
-        assert!(apply(&mut s, overlay::MenuHit::Tab(PICTURE_PAGE), Press::Left));
+        assert!(apply(&mut s, overlay::MenuHit::Tab(INTERFACE_PAGE), Press::Left));
 
         // First click selects, second steps to the next choice and saves it.
-        s.menu.cursor[PICTURE_PAGE] = row + 1;
+        s.menu.cursor[INTERFACE_PAGE] = row + 1;
         assert!(apply(&mut s, overlay::MenuHit::Row(row), Press::Left));
-        assert_eq!(s.menu.cursor[PICTURE_PAGE], row);
+        assert_eq!(s.menu.cursor[INTERFACE_PAGE], row);
         assert_eq!(s.opts[0].wanted, saved);
         assert!(apply(&mut s, overlay::MenuHit::Row(row), Press::Left));
         assert_eq!(s.menu.edit, None);

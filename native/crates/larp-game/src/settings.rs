@@ -93,6 +93,8 @@ pub enum Target {
     RainFix,
     /// When warnings lie over the game: 0 never, 1 when they are due, 2 always.
     PerfAlerts,
+    /// How the F10 menu looks: Tequila's glass, or the game's own dark menu.
+    F10Style,
     /// How dense the panels' background is, as a part.
     PanelOpacity,
     /// The levels below the title's choice every streamed texture is asked
@@ -282,6 +284,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
+            Target::F10Style => Some("tequila"),
             Target::PanelOpacity => Some("80%"),
             Target::Ours(ours) => Some(ours.usual()),
         }
@@ -341,6 +344,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::RainFix
             | Target::PerfAlerts
+            | Target::F10Style
             | Target::PanelOpacity
             | Target::Ours(_) => false,
         }
@@ -663,6 +667,8 @@ const PANEL_OPACITIES: &[Choice] = &[
 ];
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
+/// `f10_style`: how the F10 menu looks.
+const F10_STYLES: &[Choice] = &[c("tequila", 0.0), c("game", 1.0)];
 /// Nits for the title's HDR peak brightness.
 const HDR_PEAKS: &[Choice] = numbers![
     400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
@@ -837,7 +843,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 130;
+pub const TEQUILAS: usize = 131;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1460,6 +1466,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: PERF_ALERTS,
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "f10_style",
+        page: Page::Picture,
+        label: "F10 menu style",
+        about: "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies at once.",
+        target: Target::F10Style,
+        choices: F10_STYLES,
+        when: When::Now,
+        env: Some("LARP_F10_STYLE"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

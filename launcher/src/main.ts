@@ -21,20 +21,30 @@ import {
   advancedGroups,
   advancedOverrideFields,
   autoCenterOptions,
+  cameraFields,
   friendlyDescriptions,
   aspectRatios,
+  frameGenFields,
   gameTabLaunchFields,
   dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
+  hdrColorFields,
   icons,
+  interfaceOverlayFields,
   isBinarySwitchDef,
   keybindGroups,
   launchFields,
+  nativeBadgeKeys,
   nativeNotes,
   nativeOnlyFields,
+  neuralRenderingFields,
   pathFields,
   postfxFields,
+  rayTracingCoreFields,
+  rayTracingFallbackFields,
+  rayTracingHwFields,
+  rayTracingTabFields,
   worldFields,
   promptStyleOptions,
   resolutionAspect,
@@ -44,6 +54,7 @@ import {
   settingsTabs,
   sprintModeOptions,
   soundTabFields,
+  upscalingCoreFields,
   upscalingTabFields,
   type LaunchFieldMeta,
   type LaunchOptions,
@@ -891,7 +902,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   const readable = label ?? definitions.get(key)?.label ?? key
   const valLabel = key === 'audio_device'
     ? keepAudioDeviceName(nextValue)
-    : key === 'audio_volume' ? formatSliderReadout(key, nextValue).text
+    : SLIDER_KEYS.has(key) ? formatSliderReadout(key, nextValue).text
     : nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
 
@@ -1308,6 +1319,19 @@ function renderSegmentedHtml(
     .join('')}</div>`
 }
 
+const SLIDER_KEYS = new Set([
+  'upscaler_sharpening',
+  'gamma',
+  'audio_volume',
+  'color_temperature',
+  'yellow_filter',
+  'first_person_fov',
+  'nr_intensity',
+  'nr_structure',
+  'nr_tone',
+  'nr_color_tone',
+])
+
 function formatSliderReadout(
   key: string,
   val: string,
@@ -1330,6 +1354,34 @@ function formatSliderReadout(
   if (key === 'audio_volume') {
     const percent = val === 'default' ? 100 : Math.min(100, Math.max(0, Number.parseInt(val, 10) || 0))
     return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 0, max: 20, pct: percent }
+  }
+  if (key === 'color_temperature') {
+    if (val === 'default' || val === '0%') return { text: '0%', isDefault: val === 'default', index: 100, min: 0, max: 200, pct: 50 }
+    const parsed = Number.parseInt(val, 10)
+    const clamped = Number.isFinite(parsed) ? Math.min(100, Math.max(-100, parsed)) : 0
+    return {
+      text: clamped > 0 ? `+${clamped}%` : `${clamped}%`,
+      isDefault: false,
+      index: clamped + 100,
+      min: 0,
+      max: 200,
+      pct: ((clamped + 100) / 200) * 100,
+    }
+  }
+  if (key === 'first_person_fov') {
+    if (val === 'default') return { text: 'Auto (Game)', isDefault: true, index: 90, min: 70, max: 120, pct: 40 }
+    const parsed = Number.parseInt(val, 10)
+    const clamped = Number.isFinite(parsed) ? Math.min(120, Math.max(70, parsed)) : 90
+    return { text: `${clamped}°`, isDefault: false, index: clamped, min: 70, max: 120, pct: ((clamped - 70) / 50) * 100 }
+  }
+  if (key === 'yellow_filter' || key === 'nr_intensity' || key === 'nr_structure' || key === 'nr_tone' || key === 'nr_color_tone') {
+    const defPct = key === 'nr_tone' ? 0 : 100
+    if (val === 'default') {
+      return { text: `Auto (${defPct}%)`, isDefault: true, index: Math.round(defPct / 5), min: 0, max: 20, pct: defPct }
+    }
+    const parsed = Number.parseInt(val, 10)
+    const clamped = Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : defPct
+    return { text: `${clamped}%`, isDefault: false, index: Math.round(clamped / 5), min: 0, max: 20, pct: clamped }
   }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
@@ -1972,7 +2024,7 @@ function renderTitleSettingRow(def: Definition): string {
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
-  } else if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'audio_volume')) {
+  } else if (!isRes && SLIDER_KEYS.has(def.key)) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -2023,6 +2075,7 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(def.label)}</label>
+          ${nativeBadgeKeys.has(def.key) ? '<span class="native-badge">Native</span>' : ''}
           ${def.key === 'path_tracing' ? '<span class="exp-badge">Experimental Path Tracing</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
@@ -2177,6 +2230,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
+          ${nativeBadgeKeys.has(field.key) ? '<span class="native-badge">Native</span>' : ''}
           ${field.key === 'cpuProfile' ? '<span class="exp-badge">Experimental</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
@@ -3061,7 +3115,7 @@ function drawSettingsTabContent(): void {
   settingsSearch.stale()
   host.innerHTML = settingsTabHtml(settingsTab, search)
   lightFoundSetting()
-  if (settingsTab === 'game') updateChrome()
+  if (settingsTab === 'game' || settingsTab === 'interface') updateChrome()
   if (settingsTab === 'debug') debugTab.drawn()
 }
 
@@ -3070,22 +3124,77 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
   if (id === 'graphics') {
     return `
       ${renderShareSettings()}
-      <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
-        <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
-        <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
+        <h3 class="adv-section-title">Display &amp; Window</h3>
+        <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
+      </div>`
+  }
+
+  if (id === 'hdrfx') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">HDR &amp; Color</h3>
+        <div class="flat-rows">${hdrColorFields.map(renderFieldByKey).join('')}</div>
       </div>
       <div class="adv-section">
-        <h3 class="adv-section-title">World &amp; Performance</h3>
-        <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
+        <h3 class="adv-section-title">Effects &amp; Weather</h3>
+        <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>`
+  }
+
+  if (id === 'world') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">World Detail &amp; Textures</h3>
+        <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Camera</h3>
+        <div class="flat-rows">${cameraFields.map(renderFieldByKey).join('')}</div>
+      </div>`
+  }
+
+  if (id === 'interface') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">F10 Menu, F9 Overlay &amp; HUD</h3>
+        <div class="flat-rows">${interfaceOverlayFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      ${renderAppearanceSection()}`
   }
 
   if (id === 'upscaling') {
     return `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
-      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
+      <div class="adv-section">
+        <h3 class="adv-section-title">Upscaler</h3>
+        <div class="flat-rows">${upscalingCoreFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Frame Generation &amp; Latency</h3>
+        <div class="flat-rows">${frameGenFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Neural Rendering (DLSS 5)</h3>
+        <div class="flat-rows">${neuralRenderingFields.map(renderFieldByKey).join('')}</div>
+      </div>`
+  }
+
+  if (id === 'raytracing') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">Ray Tracing &amp; Path Tracing</h3>
+        <div class="flat-rows">${rayTracingCoreFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Hardware RT &amp; Diagnostics</h3>
+        <div class="flat-rows">${rayTracingHwFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Fallback Lighting (RT Off)</h3>
+        <div class="flat-rows">${rayTracingFallbackFields.map(renderFieldByKey).join('')}</div>
+      </div>`
   }
 
   if (id === 'sound') return `<div class="flat-rows">${soundTabFields.map(renderFieldByKey).join('')}</div>`
@@ -3096,10 +3205,10 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
 
   if (id === 'game') {
     return `
-      <div class="flat-rows">
-        ${gameTabLaunchFields.map(renderFieldByKey).join('')}
+      <div class="adv-section">
+        <h3 class="adv-section-title">Startup &amp; General</h3>
+        <div class="flat-rows">${gameTabLaunchFields.map(renderFieldByKey).join('')}</div>
       </div>
-      ${renderAppearanceSection()}
       ${renderDiscordRpcSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
@@ -4627,11 +4736,23 @@ async function resetActiveSettingsTab(): Promise<void> {
   let launchChanged = false
   let tabLabel = ''
   if (settingsTab === 'graphics') {
-    tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+    tabLabel = 'Display'
+    launchChanged = resetKeys(graphicsTabFields)
+  } else if (settingsTab === 'hdrfx') {
+    tabLabel = 'HDR & FX'
+    launchChanged = resetKeys([...hdrColorFields, ...postfxFields])
+  } else if (settingsTab === 'world') {
+    tabLabel = 'World'
+    launchChanged = resetKeys([...worldFields, ...cameraFields])
+  } else if (settingsTab === 'interface') {
+    tabLabel = 'Interface'
+    launchChanged = resetKeys(interfaceOverlayFields)
   } else if (settingsTab === 'upscaling') {
-    tabLabel = 'Upscaling & Frame Gen'
+    tabLabel = 'Upscaling'
     launchChanged = resetKeys(upscalingTabFields)
+  } else if (settingsTab === 'raytracing') {
+    tabLabel = 'Ray Tracing'
+    launchChanged = resetKeys(rayTracingTabFields)
   } else if (settingsTab === 'sound') {
     tabLabel = 'Sound'
     resetKeys(soundTabFields)
@@ -6177,6 +6298,16 @@ function wireEvents(): void {
         syncSliderInPlace(key)
       } else if (key === 'audio_volume') {
         saveTitleSetting(key, idx === 20 ? 'default' : `${idx * 5}%`, undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'color_temperature') {
+        const pct = idx - 100
+        saveTitleSetting(key, pct === 0 ? 'default' : pct > 0 ? `+${pct}%` : `${pct}%`, undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'first_person_fov') {
+        saveTitleSetting(key, String(idx), undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'yellow_filter' || key === 'nr_intensity' || key === 'nr_structure' || key === 'nr_tone' || key === 'nr_color_tone') {
+        saveTitleSetting(key, `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       }
     } else if (target.dataset.kbRange && bindingsState) {

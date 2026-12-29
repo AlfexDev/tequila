@@ -276,63 +276,64 @@ impl Control {
 
     /// Label, value, when a change counts, and what it is.
     fn view(self) -> (&'static str, String, &'static str, &'static str) {
+        let t = |key: &str, fallback: &'static str| larp_core::i18n::lookup(key).unwrap_or(fallback);
         let value = match self {
             // (As they are: a file may have any number.)
             Self::Aim => format!("{:.4}", mnk::aim_sensitivity()),
             Self::Stick => format!("{:.3}", mnk::stick_sensitivity()),
             Self::Bind(i) => mnk::format_binding(mnk::CONTROLS[i].key),
-            Self::Reset => "press Enter".into(),
+            Self::Reset => larp_core::i18n::text("menu.f10.mods.press_enter").into(),
             _ => {
                 let (choices, at) = self.choices();
                 choices.get(at).cloned().unwrap_or_default()
             }
         };
         let (label, when, about) = match self {
-            Self::Aim => ("Aim sensitivity", "now", "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live."),
-            Self::Stick => ("Stick sensitivity", "now", "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse)."),
-            Self::InvertY => ("Invert Y", "now", "Invert vertical 1:1 mouse aiming."),
-            Self::Sprint => ("Sprint mode", "now", "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS)."),
-            Self::Driving => ("Keyboard driving", "now", "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles."),
+            Self::Aim => (t("menu.f10.ctrl.aim.label", "Aim sensitivity"), "now", t("menu.f10.ctrl.aim.about", "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live.")),
+            Self::Stick => (t("menu.f10.ctrl.stick.label", "Stick sensitivity"), "now", t("menu.f10.ctrl.stick.about", "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse).")),
+            Self::InvertY => (t("menu.f10.ctrl.invert_y.label", "Invert Y"), "now", t("menu.f10.ctrl.invert_y.about", "Invert vertical 1:1 mouse aiming.")),
+            Self::Sprint => (t("menu.f10.ctrl.sprint.label", "Sprint mode"), "now", t("menu.f10.ctrl.sprint.about", "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS).")),
+            Self::Driving => (t("menu.f10.ctrl.driving.label", "Keyboard driving"), "now", t("menu.f10.ctrl.driving.about", "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.")),
             Self::Center => (
-                "Vehicle auto-center",
+                t("menu.f10.ctrl.center.label", "Vehicle auto-center"),
                 if tequila_input::auto_center_hook_active() { "now" } else { "next start" },
-                "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.",
+                t("menu.f10.ctrl.center.about", "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live."),
             ),
-            Self::Actions => ("Native PC actions", "now", "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim."),
-            Self::Wheel => ("Wheel weapon switch", "now", "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected)."),
-            Self::Layout => ("Automatic controller layout", "now", "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped."),
-            Self::Prompts => ("Button prompts", "next start", "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation."),
+            Self::Actions => (t("menu.f10.ctrl.actions.label", "Native PC actions"), "now", t("menu.f10.ctrl.actions.about", "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.")),
+            Self::Wheel => (t("menu.f10.ctrl.wheel.label", "Wheel weapon switch"), "now", t("menu.f10.ctrl.wheel.about", "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).")),
+            Self::Layout => (t("menu.f10.ctrl.layout.label", "Automatic controller layout"), "now", t("menu.f10.ctrl.layout.about", "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped.")),
+            Self::Prompts => (t("menu.f10.ctrl.prompts.label", "Button prompts"), "next start", t("menu.f10.ctrl.prompts.about", "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation.")),
             Self::Pad(Pad::OtherLight) => (
-                "Other controllers LED",
+                t("menu.f10.ctrl.other_light.label", "Other controllers LED"),
                 "now",
-                "Auto runs Xbox Guide and GameSir/PadLights RGB when no DualSense is detected. Dynamic/color overrides always run.",
+                t("menu.f10.ctrl.other_light.about", "Auto runs Xbox Guide and GameSir/PadLights RGB when no DualSense is detected. Dynamic/color overrides always run."),
             ),
-            Self::Pad(Pad::LightBar) => ("PlayStation light bar", "now", "Dynamic follows game effects. Launch default restores the original light bar setting."),
-            Self::Pad(Pad::Triggers) => ("DualSense trigger strength", "now", "Change resistance and vibration on adaptive triggers. Requires DualSense trigger effects."),
-            Self::Pad(Pad::Speaker) => ("DualSense speaker volume", "now", "How much louder the controller's speaker is than the game's own mix."),
+            Self::Pad(Pad::LightBar) => (t("menu.f10.ctrl.lightbar.label", "PlayStation light bar"), "now", t("menu.f10.ctrl.lightbar.about", "Dynamic follows game effects. Launch default restores the original light bar setting.")),
+            Self::Pad(Pad::Triggers) => (t("menu.f10.ctrl.triggers.label", "DualSense trigger strength"), "now", t("menu.f10.ctrl.triggers.about", "Change resistance and vibration on adaptive triggers. Requires DualSense trigger effects.")),
+            Self::Pad(Pad::Speaker) => (t("menu.f10.ctrl.speaker.label", "DualSense speaker volume"), "now", t("menu.f10.ctrl.speaker.about", "How much louder the controller's speaker is than the game's own mix.")),
             Self::Pad(Pad::HapticsBoost) => (
-                "DualSense haptics boost",
+                t("menu.f10.ctrl.haptics_boost.label", "DualSense haptics boost"),
                 "now",
-                "As in VODKA / GIN TONIC: stronger USB haptics and rumble than on PS5, up to about an Xbox pad at max. Quiet effects grow, full stays full.",
+                t("menu.f10.ctrl.haptics_boost.about", "As in VODKA / GIN TONIC: stronger USB haptics and rumble than on PS5, up to about an Xbox pad at max. Quiet effects grow, full stays full."),
             ),
             Self::Pad(Pad::TriggerBoost) => (
-                "DualSense triggers above PS5",
+                t("menu.f10.ctrl.trigger_boost.label", "DualSense triggers above PS5"),
                 "now",
-                "As in VODKA: 10 is the PS5's strength, 11 to 20 stiffer, up to the controller's full at 20. Needs trigger strength on strong.",
+                t("menu.f10.ctrl.trigger_boost.about", "As in VODKA: 10 is the PS5's strength, 11 to 20 stiffer, up to the controller's full at 20. Needs trigger strength on strong."),
             ),
             Self::Pad(Pad::Touchpad) => (
-                "DualSense touchpad",
+                t("menu.f10.ctrl.touchpad.label", "DualSense touchpad"),
                 "now",
-                "As in VODKA: on the map one finger moves it and two zoom it; while playing, swipes press the D-pad.",
+                t("menu.f10.ctrl.touchpad.about", "As in VODKA: on the map one finger moves it and two zoom it; while playing, swipes press the D-pad."),
             ),
-            Self::Pad(Pad::TouchSpeed) => ("Touchpad map speed", "now", "How fast the touchpad moves and zooms the map."),
+            Self::Pad(Pad::TouchSpeed) => (t("menu.f10.ctrl.touch_speed.label", "Touchpad map speed"), "now", t("menu.f10.ctrl.touch_speed.about", "How fast the touchpad moves and zooms the map.")),
             Self::Pad(Pad::Background) => (
-                "Controller in the background",
+                t("menu.f10.ctrl.background.label", "Controller in the background"),
                 "now",
-                "The controller keeps playing while another window is in front. Keyboard and mouse still need the game's window.",
+                t("menu.f10.ctrl.background.about", "The controller keeps playing while another window is in front. Keyboard and mouse still need the game's window."),
             ),
             Self::Bind(i) => (mnk::CONTROLS[i].label, "rebind", mnk::CONTROLS[i].about),
-            Self::Reset => ("Reset controls to defaults", "now", "Restore all default Mouse & Keyboard settings and bindings in bindings.ini."),
+            Self::Reset => (t("menu.f10.ctrl.reset.label", "Reset controls to defaults"), "now", t("menu.f10.ctrl.reset.about", "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.")),
         };
         (label, value, when, about)
     }
@@ -411,7 +412,7 @@ impl Menu {
                 Err(e) => format!("Cleared {}, could not save ({e}).", control.label),
             },
             _ if crate::panels::is_overlay_key(vk.into()) => {
-                format!("{} is the performance overlay's key (HDR & FX page).", mnk::vk_name(vk))
+                format!("{} is the performance overlay's key (Interface page).", mnk::vk_name(vk))
             }
             _ => {
                 let name = mnk::vk_name(vk);
@@ -428,7 +429,7 @@ impl Menu {
         let list = all();
         let at = self.cursor[CONTROLS_PAGE].min(list.len() - 1);
         let top = self.top[CONTROLS_PAGE];
-        let about = span(1, "Controller and mouse & keyboard.", Tone::Dim);
+        let about = span(1, larp_core::i18n::text("menu.f10.about.controls"), Tone::Dim);
         let count = span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim);
         let mut rows = vec![title_bar(CONTROLS_PAGE), limiter_row(), row(Band::Plain, vec![about, count]), rule()];
         for slot in 0..VISIBLE {
@@ -460,11 +461,11 @@ impl Menu {
         rows.push(rule());
         rows.extend(wrapped(list[at].view().3, ABOUT_ROWS, Tone::Text));
         let (effect, tone) = match list[at] {
-            _ if self.rebind.is_some() => ("Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned(), Tone::Later),
-            Control::Pad(pad) if pad.row().is_some() => ("Applies immediately and is kept for every start (menu_style.ini).".to_owned(), Tone::Now),
-            Control::Pad(_) => ("Applies until the game closes. The launcher keeps this choice for every start.".to_owned(), Tone::Now),
-            Control::Bind(i) => (format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text), Tone::Now),
-            _ => ("Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned(), Tone::Now),
+            _ if self.rebind.is_some() => (larp_core::i18n::text("menu.f10.ctrl.effect.rebind").to_owned(), Tone::Later),
+            Control::Pad(pad) if pad.row().is_some() => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_saved").to_owned(), Tone::Now),
+            Control::Pad(_) => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_session").to_owned(), Tone::Now),
+            Control::Bind(i) => (larp_core::i18n::format("menu.f10.ctrl.effect.bind", &[&mnk::CONTROLS[i].default_text]), Tone::Now),
+            _ => (larp_core::i18n::text("menu.f10.ctrl.effect.mnk").to_owned(), Tone::Now),
         };
         rows.extend(wrapped(&effect, EFFECT_ROWS, tone));
         let status = self.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
@@ -481,7 +482,7 @@ impl Menu {
             "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
         };
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-        Panel { columns: COLUMNS, rows }
+        Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: CONTROLS_PAGE }
     }
 }
 

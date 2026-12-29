@@ -1279,7 +1279,7 @@ mod sampler {
                 if let Some(d) = limiter.filter(|d| d.is_memory()) {
                     limiter_rows(&mut rows, &d);
                 }
-                return Panel { columns: COLUMNS, rows };
+                return Panel { columns: COLUMNS, rows, tabs: Vec::new(), active_tab: 0 };
             }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
@@ -1369,7 +1369,7 @@ mod sampler {
             if waiting > 0 {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
-            Panel { columns: COLUMNS, rows }
+            Panel { columns: COLUMNS, rows, tabs: Vec::new(), active_tab: 0 }
         }
 
         /// Builds a structured Tequila F9 [`PerfSnapshot`] off-present on the

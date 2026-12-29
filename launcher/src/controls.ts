@@ -98,7 +98,82 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'overlay_mode', 'overlay_key', 'first_person_key', 'fastStartup']
+export const nativeOnlyFields: string[] = [
+  'steadyLight',
+  'rtFarObjects',
+  'rdna2ShadowFix',
+  'fastStartup',
+  'sharper_textures',
+  // Upscaling / DLSS / FSR / Neural Rendering (Native)
+  'dlss_preset',
+  'fsr4_int8',
+  'nr_passes',
+  'nr_color_tone',
+  // Ray Tracing & Lighting (Native)
+  'hw_rt_host',
+  'hw_rt_positions',
+  'hw_rt_compact',
+  'distant_rt_shadows',
+  'shadow_lift',
+  'water_light',
+  'light_estimate',
+  'neutral_probe',
+  'reflection_estimate',
+  'fog_cap',
+  'mirror_light',
+  // HDR, Color & Effects (Native)
+  'hdr_brightness_multiplier',
+  'hdr_peak_nits',
+  'color_temperature',
+  'darkening_strength',
+  'screen_overlay',
+  'lens_flare',
+  'weather',
+  // Display, Camera, Overlay & System (Native)
+  'aspect_ratio',
+  'supersampling',
+  'stretch',
+  'pause_bars',
+  'cutscene_bars',
+  'adapter',
+  'pace',
+  'dark_title',
+  'skip_intro',
+  'skip_start',
+  'keep_awake',
+  'pause_idle',
+  'record_side',
+  'screenshot_folder',
+  'dsp_gain',
+  'preload_workers',
+  'mip_bias',
+  'leave_out',
+  'nvapi_cvv',
+  'hud_placement',
+  'hud_scale',
+  'panel_side',
+  'overlay_mode',
+  'overlay_key',
+  'first_person_key',
+  'pad_first_person',
+  'camera_notice',
+  // Sound (Native)
+  'audio_device',
+  'audio_volume',
+  'audio_mute_background',
+  'audio_speakers',
+  'audio_latency',
+  'audio_cores',
+  'audio_realtime',
+]
+
+/** Keys that display a compact `Native` badge beside their label (includes those with bespoke dim hints). */
+export const nativeBadgeKeys: ReadonlySet<string> = new Set([
+  ...nativeOnlyFields,
+  'ray_tracing',
+  'path_tracing',
+  'standalone_rtao',
+])
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -326,7 +401,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsHapticsGainDb',
     label: 'Haptics Gain',
-    description: 'Adjusts DualSense actuator strength (-24 to +24 dB). Leave blank for automatic (0 dB with PS5 feel, +8 dB without).',
+    description: 'Adjusts DualSense actuator strength (-24 to +24 dB). Leave blank for automatic (-6 dB with PS5 feel to match PC DualSense level, +8 dB without).',
     control: 'integer',
     placeholder: 'Auto',
     unit: 'dB',
@@ -535,10 +610,14 @@ export const launchFields: LaunchFieldMeta[] = [
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
-  { id: 'graphics', label: 'Graphics' },
-  { id: 'upscaling', label: 'Upscaling & Frame Gen' },
+  { id: 'graphics', label: 'Display' },
+  { id: 'upscaling', label: 'Upscaling' },
+  { id: 'raytracing', label: 'Ray Tracing' },
+  { id: 'hdrfx', label: 'HDR & FX' },
+  { id: 'world', label: 'World' },
+  { id: 'interface', label: 'Interface' },
   { id: 'sound', label: 'Sound' },
-  { id: 'keybinds', label: 'Keybinds' },
+  { id: 'keybinds', label: 'Controls' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
   { id: 'debug', label: 'Debug' },
@@ -646,33 +725,42 @@ export const keybindGroups: KeybindGroupMeta[] = [
   },
 ]
 
-/** Player-facing primary Graphics tab fields (in clean player priority order). */
+/** Player-facing Graphics tab — Display & Window section. */
 export const graphicsTabFields: string[] = [
   'console',
-  'ray_tracing',
-  'beer_rr',
-  'path_tracing',
-  'sharpShadows',
   'display_mode',
-  'hdr',
   'aspectRatio',
   'resolution',
+  'aspect_ratio',
+  'supersampling',
+  'stretch',
   'ultrawide',
   'allowTearing',
   'vsync',
   'frame_rate',
   'frameCap',
-  'texture_detail',
-  'sharper_textures',
-  'full_reflections',
-  'steadyLight',
-  'rtFarObjects',
+  'pace',
+  'sync_interval',
+  'scaling_mode',
+  'adapter',
+  'dark_title',
+  'cutscene_bars',
+  'pause_bars',
+]
+
+/** HDR, Exposure & Color section under Graphics. */
+export const hdrColorFields: string[] = [
+  'hdr',
+  'hdr_peak_brightness',
+  'hdr_black_level',
+  'hdr_brightness',
+  'hdr_paper_white',
+  'hdr_brightness_multiplier',
+  'hdr_peak_nits',
+  'exposure',
   'gamma',
-  'perfOverlay',
-  'overlay_mode',
-  'overlay_key',
-  'first_person_key',
-  'hidePipelineBanner',
+  'color_temperature',
+  'yellow_filter',
 ]
 
 // The Aspect ratio choice is adapted from VK (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
@@ -726,34 +814,74 @@ export const dualsenseFields: string[] = [
   'dsHapticsLog',
 ]
 
-/** Post-processing & screen effect toggles shown under Graphics. */
+/** Post-processing, screen effects & weather toggles shown under Graphics. */
 export const postfxFields: string[] = [
-  'motion_blur',
   'depth_of_field',
   'vignette',
   'aim_vignette',
   'dark_edges',
+  'screen_overlay',
+  'darkening_strength',
   'heat_haze',
+  'lens_flare',
+  'motion_blur',
+  'motion_blur_limit',
+  'motion_blur_scale',
+  'taa',
   'fogFilter',
+  'rain_fix',
+  'weather',
+  'sharpShadows',
 ]
 
-/** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_density']
+/** World detail, population & texture streaming shown under Game & Paths. */
+export const worldFields: string[] = [
+  'draw_scale',
+  'crowd_density',
+  'traffic_density',
+  'texture_detail',
+  'sharper_textures',
+  'mip_bias',
+]
+
+/** Camera controls shown under Game & Paths. */
+export const cameraFields: string[] = [
+  'first_person',
+  'first_person_fov',
+  'first_person_key',
+  'pad_first_person',
+]
+
+/** F10 menu, F9 performance overlay & HUD controls shown under Game & Paths. */
+export const interfaceOverlayFields: string[] = [
+  'f10_style',
+  'perfOverlay',
+  'overlay_mode',
+  'overlay_key',
+  'panel_side',
+  'panel_scale',
+  'panel_opacity',
+  'perf_alerts',
+  'hidePipelineBanner',
+  'hud_placement',
+  'hud_scale',
+  'camera_notice',
+]
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
-export const upscalingTabFields: string[] = [
+export const upscalingCoreFields: string[] = [
   'upscaler',
   'upscaler_mode',
-  'dlssPreset',
-  'ray_reconstruction',
-  'rrPreset',
-  'standalone_rtao',
-  'neural_rendering',
-  'neural_rendering_scale',
-  'dlssInt8',
-  'dlssInt8FgEngine',
   'upscaler_sharpening',
   'upscaler_sharpener',
+  'dlssPreset',
+  'dlss_preset',
+  'dlssInt8',
+  'dlssInt8FgEngine',
+  'fsr4_int8',
+]
+
+export const frameGenFields: string[] = [
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
@@ -764,10 +892,65 @@ export const upscalingTabFields: string[] = [
   'frame_warp_reach',
 ]
 
+export const neuralRenderingFields: string[] = [
+  'neural_rendering',
+  'neural_rendering_scale',
+  'nr_passes',
+  'nr_color_tone',
+  'nr_intensity',
+  'nr_structure',
+  'nr_tone',
+  'nr_skin',
+]
+
+export const upscalingTabFields: string[] = [
+  ...upscalingCoreFields,
+  ...frameGenFields,
+  ...neuralRenderingFields,
+]
+
+/** Dedicated Ray Tracing & Lighting tab fields. */
+export const rayTracingCoreFields: string[] = [
+  'ray_tracing',
+  'ray_reconstruction',
+  'rrPreset',
+  'rr_preset',
+  'beer_rr',
+  'path_tracing',
+  'standalone_rtao',
+  'full_reflections',
+  'steadyLight',
+  'rtFarObjects',
+  'distant_rt_shadows',
+]
+
+export const rayTracingHwFields: string[] = [
+  'hw_rt_host',
+  'hw_rt_positions',
+  'hw_rt_compact',
+]
+
+export const rayTracingFallbackFields: string[] = [
+  'light_estimate',
+  'neutral_probe',
+  'reflection_estimate',
+  'mirror_light',
+  'fog_cap',
+  'water_light',
+  'shadow_lift',
+]
+
+export const rayTracingTabFields: string[] = [
+  ...rayTracingCoreFields,
+  ...rayTracingHwFields,
+  ...rayTracingFallbackFields,
+]
+
 /** The Sound page, after COROQ 1.5.1 (GPL-3.0-or-later). Only the native engine has it. */
 export const soundTabFields: string[] = [
   'audio_device',
   'audio_volume',
+  'dsp_gain',
   'audio_mute_background',
   'audio_speakers',
   'audio_latency',
@@ -776,7 +959,18 @@ export const soundTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'fastStartup', 'weatherFix', 'allowDevUpdates']
+export const gameTabLaunchFields: string[] = [
+  'engine',
+  'skipIntro',
+  'skip_intro',
+  'fastStartup',
+  'skip_start',
+  'keep_awake',
+  'pause_idle',
+  'screenshot_folder',
+  'weatherFix',
+  'allowDevUpdates',
+]
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -786,6 +980,10 @@ export const advancedEngineFields: string[] = [
   'lazyPipelines',
   'subrenderWorkers',
   'prepareMode',
+  'preload_workers',
+  'record_side',
+  'nvapi_cvv',
+  'leave_out',
   'mipBias',
   'streamBudget',
   'cardBudget',
@@ -796,11 +994,6 @@ export const advancedEngineFields: string[] = [
   'amdFoliageFix',
   'rdna2ShadowFix',
   'dstorageCacheGb',
-  'scaling_mode',
-  'taa',
-  'motion_blur_limit',
-  'motion_blur_scale',
-  'sync_interval',
 ]
 
 export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
@@ -839,6 +1032,20 @@ export const friendlyDescriptions: Record<string, string> = {
   crowd_density: 'How many pedestrians spawn. Lower cuts CPU AI and draw load; changes apply live.',
   traffic_density: 'How many road and parked vehicles spawn. Lower cuts CPU simulation and draw load; changes apply live.',
   gamma: 'Display brightness curve. Auto matches the console default (2.40).',
+  f10_style: "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies immediately.",
+  aspect_ratio: 'Native renderer INI aspect ratio for 2560x1440 (e.g. 21:9 gives 3440x1440). Applies on next launch. The Aspect ratio selector above updates Resolution for both engines.',
+  supersampling: 'Renders larger than Resolution and downsamples to fit. Up to 3840x2160 (2560x1440 on Series S). Requires Native; applies on next launch.',
+  dlss_preset: 'Native INI override for the DLSS Super Resolution model (K/J/M/L). Changes apply immediately.',
+  rr_preset: 'Native INI override for the Ray Reconstruction model (D/E/F). Auto uses E, or F in Performance modes where supported.',
+  mip_bias: 'Native INI texture LOD bias. Below 0 sharpens textures (may shimmer). Stable tracks the upscaler render scale safely. Applies on next launch.',
+  skip_intro: 'Native INI intro video setting. On skips videos before the menu; All skips the menu background movies too.',
+  nr_passes: 'Runs DLSS 5 Neural Rendering on its own output up to 10 times. Each pass adds GPU time and VRAM usage; changing reloads the model.',
+  nr_color_tone: 'How much of DLSS 5 color grading to blend in. At 0% only lighting and detail change; below 100% adds a color pass.',
+  color_temperature: 'Cool the scene toward blue (-100%) or warm it toward yellow (+100%). Interface colors stay untouched.',
+  darkening_strength: 'Scale dark screen edges and the screen overlay together. Custom follows their individual switches.',
+  hw_rt_host: 'Uses the GPU hardware ray-tracing structure builder (fixed in Native).',
+  hw_rt_positions: 'Always exposes hit triangle positions to ray shaders (fixed in Native).',
+  hw_rt_compact: 'Compacts ray-tracing acceleration structures when requested by the title (fixed in Native).',
 }
 
 export interface SegmentedOption {
@@ -971,6 +1178,89 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'mini', label: 'Mini' },
     { value: 'simple', label: 'Simple' },
     { value: 'full', label: 'Full' },
+  ],
+  f10_style: [
+    { value: 'default', label: 'Tequila', matches: ['default', 'tequila'] },
+    { value: 'game', label: 'Game' },
+  ],
+  panel_side: [
+    { value: 'default', label: 'Left', matches: ['default', 'left'] },
+    { value: 'right', label: 'Right' },
+  ],
+  hud_placement: [
+    { value: 'default', label: 'Centered', matches: ['default', 'centered'] },
+    { value: 'screen edges', label: 'Screen edges' },
+  ],
+  perf_alerts: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'always', label: 'Always' },
+    { value: 'off', label: 'Off' },
+  ],
+  first_person_key: [
+    { value: 'default', label: 'F7', matches: ['default', 'f7'] },
+    { value: 'off', label: 'Off' },
+  ],
+  aspect_ratio: [
+    { value: 'default', label: '16:9', matches: ['default', '16:9'] },
+    { value: '16:10', label: '16:10' },
+    { value: '21:9', label: '21:9' },
+    { value: '32:9', label: '32:9' },
+    { value: '4:3', label: '4:3' },
+  ],
+  supersampling: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: '1.25', label: '1.25×' },
+    { value: '1.5', label: '1.5×' },
+    { value: '2', label: '2×' },
+  ],
+  weather: [
+    { value: 'default', label: 'Game', matches: ['default', 'game'] },
+    { value: 'rain', label: 'Rain' },
+    { value: 'varied', label: 'Varied' },
+  ],
+  leave_out: [
+    { value: 'default', label: 'Run', matches: ['default', 'run'] },
+    { value: 'left out', label: 'Left out' },
+  ],
+  pace: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'auto', label: 'Auto' },
+    { value: '1', label: '1' },
+    { value: '2', label: '2' },
+    { value: '4', label: '4' },
+  ],
+  dark_title: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'off', label: 'Off' },
+    { value: 'on', label: 'On' },
+  ],
+  skip_intro: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+    { value: 'all', label: 'All' },
+  ],
+  pause_idle: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: '1 min', label: '1 min' },
+    { value: '5 min', label: '5 min' },
+  ],
+  screenshot_folder: [
+    { value: 'default', label: 'Tequila', matches: ['default', 'tequila'] },
+    { value: 'pictures', label: 'Pictures' },
+    { value: 'captures', label: 'Captures' },
+  ],
+  dlss_preset: [
+    { value: 'default', label: 'Auto' },
+    { value: 'k', label: 'K' },
+    { value: 'j', label: 'J' },
+    { value: 'm', label: 'M' },
+    { value: 'l', label: 'L' },
+  ],
+  rr_preset: [
+    { value: 'default', label: 'Auto' },
+    { value: 'd', label: 'D' },
+    { value: 'e', label: 'E' },
+    { value: 'f', label: 'F' },
   ],
   audio_mute_background: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },

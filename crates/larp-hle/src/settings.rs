@@ -415,6 +415,11 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::PanelScale => parse_panel_scale_env(text),
         Target::ColorFilter => parse_scale_env(text, 0.0, 1.0),
         Target::PanelOpacity => parse_scale_env(text, 0.20, 1.0),
+        Target::F10Style => match text.trim().to_ascii_lowercase().as_str() {
+            "tequila" => Some(0.0),
+            "game" => Some(1.0),
+            _ => None,
+        },
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(text).map(f64::from),
     }
 }
@@ -510,6 +515,7 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::F10Style => larp_gpu::overlay::ask_menu_style(larp_gpu::overlay::MenuStyle::from_setting(value)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -554,6 +560,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelOpacity
+        | Target::F10Style
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1044,7 +1051,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::PanelScale
             | Target::PanelOpacity
             | Target::RainFix
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::F10Style => None,
         }
     }
 }
@@ -1093,7 +1101,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::PanelScale
             | Target::PanelOpacity
             | Target::RainFix
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::F10Style => {}
         }
     }
 }
@@ -2553,8 +2562,12 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
-        press(UP); // Wrap to the performance alerts row at the bottom of HDR & FX.
+        // Interface is 2 steps back from Display (Display -> Controls -> Interface).
+        // Rows: panel_scale, panel_opacity, perf_alerts, f10_style.
+        press(PREV_PAGE);
+        press(PREV_PAGE);
+        press(UP);
+        press(UP); // perf_alerts sits just above f10_style.
         // F10 offers default, auto, always, off; each applies at once.
         for (label, mode) in [("off", Mode::Off), ("default", Mode::Auto), ("auto", Mode::Auto), ("always", Mode::Always)] {
             press(CONFIRM);
@@ -2609,9 +2622,10 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
-        press(UP);
-        press(UP); // Performance overlay size sits just above alerts on HDR & FX.
+        // Interface is 2 steps back from Display (Display -> Controls -> Interface).
+        // Rows: panel_scale (index 0), panel_opacity, perf_alerts, f10_style.
+        press(PREV_PAGE);
+        press(PREV_PAGE);
         if case == "50" {
             // An invalid override leaves the saved choice editable.
             assert_eq!(panel_scale(), 75);
@@ -2956,6 +2970,9 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
+        // Ray Tracing is 2 steps forward from Display (Display -> Upscaling -> Ray Tracing).
+        press(NEXT_PAGE);
+        press(NEXT_PAGE);
         press(CONFIRM);
         press(RIGHT);
         press(CONFIRM);

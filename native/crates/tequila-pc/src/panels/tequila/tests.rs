@@ -62,7 +62,8 @@ fn folder(name: &str) -> PathBuf {
 /// arming the engine or depending on the test machine's GPU.
 fn max_rt_panel(state: &str, value: &str, badge: &str) {
     let mut menu = menu::Menu::default();
-    menu.cursor[menu::PICTURE_PAGE] = menu.rows().iter().position(|&key| key == "beer_rr").unwrap();
+    menu.page = menu::RAY_TRACING_PAGE;
+    menu.cursor[menu::RAY_TRACING_PAGE] = menu.rows().iter().position(|&key| key == "beer_rr").unwrap();
     menu.scroll();
     let panel = menu.panel(state);
     let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
@@ -100,7 +101,8 @@ fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
     max_rt_panel("Waiting for Ray Reconstruction: turn it on to use Max Ray Tracing.", "Saved on", "inactive");
     max_rt_panel(render::raw::LOW_VRAM, "Saved on", "paused");
     let mut menu = menu::Menu::default();
-    menu.cursor[menu::PICTURE_PAGE] = menu.rows().iter().position(|&key| key == "ray_reconstruction").unwrap();
+    menu.page = menu::RAY_TRACING_PAGE;
+    menu.cursor[menu::RAY_TRACING_PAGE] = menu.rows().iter().position(|&key| key == "ray_reconstruction").unwrap();
     menu.scroll();
     let panel = menu.panel(render::raw::LOW_VRAM);
     let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
@@ -131,9 +133,9 @@ fn exit_game_needs_a_second_press_and_never_writes_a_setting() {
         menu.poll(0, &[]);
     };
     press(&mut menu, f1::TOGGLE);
-    press(&mut menu, menu::LEFT);
-    assert_eq!(menu.page, menu::NATIVE_PAGE);
-    press(&mut menu, menu::UP);
+    menu.page = menu::INTERFACE_PAGE;
+    menu.cursor[menu.page] = menu.rows().len() - 1;
+    menu.scroll();
     assert_eq!(menu.rows()[menu.cursor[menu.page]], "exit_game");
     let value = |menu: &mut menu::Menu| {
         let panel = menu.panel("");
@@ -206,7 +208,7 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
         m.poll(0, &[]);
     };
     press(&mut menu, f1::TOGGLE);
-    menu.page = menu::HDR_FX_PAGE;
+    menu.page = menu::CAMERA_WORLD_PAGE;
     menu.cursor[menu.page] = menu.rows().iter().position(|&key| key == "pad_first_person").unwrap();
     assert_eq!(binding(), Bind::Off);
     for (bind, text) in [
@@ -292,8 +294,10 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
 
     // A choice is kept, and the rest of the file is as it was.
     let list = |own: &Tequila| own.menu.rows();
-    let to = list(&own).iter().position(|&k| k == "upscaler_mode").expect("on the first page");
-    own.menu.cursor[0] = to;
+    own.menu.page = menu::UPSCALING_PAGE;
+    let to = list(&own).iter().position(|&k| k == "upscaler_mode").expect("on Upscaling page");
+    own.menu.cursor[menu::UPSCALING_PAGE] = to;
+    own.menu.scroll();
     press(&mut own, menu::CONFIRM);
     press(&mut own, menu::DOWN);
     seen("f10-choosing", output);
@@ -304,8 +308,8 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     assert!(text.contains("somebodys_own = 7") && text.contains("upscaler_mode = "), "{text}");
 
     // What is only tried out goes again.
-    own.menu.page = menu::HDR_FX_PAGE;
-    own.menu.cursor[1] = list(&own).iter().position(|&k| k == "first_person_fov").unwrap();
+    own.menu.page = menu::CAMERA_WORLD_PAGE;
+    own.menu.cursor[menu::CAMERA_WORLD_PAGE] = list(&own).iter().position(|&k| k == "first_person_fov").unwrap();
     press(&mut own, menu::CONFIRM);
     press(&mut own, menu::RIGHT);
     press(&mut own, menu::RIGHT);
@@ -346,7 +350,9 @@ fn an_upscaler_mode_chosen_in_f10_is_there_after_a_restart() {
     let edit = || {
         let mut m = menu::Menu::default();
         press(&mut m, f1::TOGGLE);
-        m.cursor[menu::PICTURE_PAGE] = m.rows().iter().position(|&key| key == "upscaler_mode").unwrap();
+        m.page = menu::UPSCALING_PAGE;
+        m.cursor[menu::UPSCALING_PAGE] = m.rows().iter().position(|&key| key == "upscaler_mode").unwrap();
+        m.scroll();
         press(&mut m, menu::CONFIRM);
         m
     };
@@ -405,7 +411,8 @@ fn tracing_cycles_from_off_without_duplicate_defaults() {
         m.poll(0, &[]);
     };
     press(&mut m, f1::TOGGLE);
-    let page = menu::PICTURE_PAGE;
+    let page = menu::RAY_TRACING_PAGE;
+    m.page = page;
     assert_eq!(m.page, page);
     for (key, values) in [
         ("path_tracing", &["lite", "full", "off"][..]),
@@ -449,24 +456,6 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
         m.poll(0, &[]);
     };
     press(&mut m, f1::TOGGLE);
-    press(&mut m, menu::LEFT);
-    let page = menu::NATIVE_PAGE;
-    assert_eq!(m.page, page);
-    let rows = m.rows();
-    let at = |key| rows.iter().position(|&k| k == key).unwrap();
-    let select = |m: &mut menu::Menu, key| {
-        m.cursor[page] = at(key);
-        m.scroll();
-        m.show();
-        press(m, menu::CONFIRM);
-    };
-    select(&mut m, "color_temperature");
-    press(&mut m, menu::LEFT);
-    assert_eq!(pick("color_temperature"), settings::named("color_temperature", "-1%").unwrap());
-    press(&mut m, menu::BACK);
-    assert_eq!(pick("color_temperature"), None);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
-
     for (key, direction, value) in [
         ("color_temperature", menu::RIGHT, "+1%"),
         ("darkening_strength", menu::RIGHT, "0%"),
@@ -474,21 +463,42 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
         ("nr_passes", menu::RIGHT, "2"),
         ("sharper_textures", menu::RIGHT, "on"),
     ] {
-        select(&mut m, key);
+        let page = menu::page_of_key(key).unwrap();
+        m.page = page;
+        let rows = m.rows();
+        let at = rows.iter().position(|&k| k == key).unwrap();
+        m.cursor[page] = at;
+        m.scroll();
+        m.show();
+        press(&mut m, menu::CONFIRM);
+        if key == "color_temperature" {
+            press(&mut m, menu::LEFT);
+            assert_eq!(pick("color_temperature"), settings::named("color_temperature", "-1%").unwrap());
+            press(&mut m, menu::BACK);
+            assert_eq!(pick("color_temperature"), None);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+            press(&mut m, menu::CONFIRM);
+        }
         press(&mut m, direction);
         press(&mut m, menu::CONFIRM);
         assert_eq!(pick(key), settings::named(key, value).unwrap(), "{key}");
         assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("{key} = {value}")));
     }
-    // All three sliders are visible at once. The pointer must move only the one it hit.
+    // Drag each slider independently on its own category page.
     let size = [1920, 1080];
-    let _ = seen("f10-native-visuals", size);
     let hit = |target| {
         (0..180).flat_map(|y| (0..320).map(move |x| [x as f32 / 320.0, y as f32 / 180.0]))
             .find(|&point| overlay::menu_hit((size[0], size[1]), point) == Some(target)).expect("visible slider")
     };
     for (key, lo, hi) in [("darkening_strength", "0%", "100%"), ("nr_color_tone", "0%", "100%"), ("color_temperature", "-100%", "+100%")] {
-        let slot = at(key) - m.top[page];
+        let page = menu::page_of_key(key).unwrap();
+        m.page = page;
+        let at = m.rows().iter().position(|&k| k == key).unwrap();
+        m.cursor[page] = at;
+        m.scroll();
+        m.show();
+        let _ = seen(&format!("f10-slider-{key}"), size);
+        let slot = at - m.top[page];
         let start = hit(overlay::MenuHit::SliderTrack(slot));
         m.click(size, start, false);
         assert!(m.drags());
@@ -498,7 +508,14 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
         assert_eq!(pick(key), settings::named(key, hi).unwrap());
         assert!(!m.drags());
     }
-    let reset = hit(overlay::MenuHit::SliderReset(at("darkening_strength") - m.top[page]));
+    let page = menu::page_of_key("darkening_strength").unwrap();
+    m.page = page;
+    let at_dark = m.rows().iter().position(|&k| k == "darkening_strength").unwrap();
+    m.cursor[page] = at_dark;
+    m.scroll();
+    m.show();
+    let _ = seen("f10-native-visuals", size);
+    let reset = hit(overlay::MenuHit::SliderReset(at_dark - m.top[page]));
     m.click(size, reset, false);
     assert_eq!(pick("darkening_strength"), None);
     press(&mut m, f1::TOGGLE);
@@ -541,11 +558,12 @@ fn the_mouse_turns_pages_and_changes_rows() {
     assert_ne!(pick(key), was, "{key}: the next one");
     own.clicked(Click { at: first, right: true });
     assert_eq!(pick(key), was, "{key}: and back");
-    let native = find(overlay::MenuHit::Tab(menu::NATIVE_PAGE)).expect("Native tab");
-    own.clicked(Click { at: native, right: false });
+    let iface = find(overlay::MenuHit::Tab(menu::INTERFACE_PAGE)).expect("Interface tab");
+    own.clicked(Click { at: iface, right: false });
     own.input(menu::UP, &[]);
     own.input(0, &[]);
-    let at = find(overlay::MenuHit::Row(menu::VISIBLE - 1)).expect("Exit Game");
+    let exit_slot = own.menu.cursor[menu::INTERFACE_PAGE] - own.menu.top[menu::INTERFACE_PAGE];
+    let at = find(overlay::MenuHit::Row(exit_slot)).expect("Exit Game");
     own.clicked(Click { at, right: false });
     let confirms = |own: &mut Tequila| own.menu.panel("").rows.iter().flat_map(|row| &row.spans).any(|s| s.text == "Confirm exit?");
     assert!(confirms(&mut own));
@@ -676,8 +694,9 @@ fn f10_gives_the_overlay_another_key_and_passes_over_those_that_are_taken() {
         m.poll(0, &[]);
     };
     press(&mut m, f1::TOGGLE);
-    m.page = menu::HDR_FX_PAGE;
+    m.page = menu::INTERFACE_PAGE;
     let next = |m: &mut menu::Menu, key: &str| {
+        m.page = menu::page_of_key(key).unwrap();
         m.cursor[m.page] = m.rows().iter().position(|&k| k == key).unwrap();
         m.scroll();
         for what in [menu::CONFIRM, menu::RIGHT, menu::CONFIRM] {
@@ -719,6 +738,48 @@ fn the_start_shows_how_many_pipelines_there_are() {
     let before = overlay::lay([2560, 1440]).len();
     assert!(starts.look(100, 900, false, false) && starts.look(400, 600, false, false));
     assert_eq!((starts.shown, overlay::lay([2560, 1440]).len()), (None, before));
+}
+
+/// Every visible setting in `settings::shown()` must map explicitly to one
+/// of the 11 F10 categories (zero dropped or silently uncategorized settings).
+#[test]
+fn every_shown_setting_lands_in_a_category() {
+    let _one = settings::alone();
+    let folder = folder("all-categories");
+    settings::load(folder.join("settings.ini"));
+    let shown = settings::shown();
+    let mut unmapped = Vec::new();
+    for o in &shown {
+        if o.def.at_launch() {
+            continue;
+        }
+        if menu::page_of_key(o.def.key).is_none() {
+            unmapped.push(o.def.key);
+        }
+    }
+    assert!(unmapped.is_empty(), "uncategorized shown settings: {unmapped:?}");
+    // Verify supersampling is in Display and f10_style is in Interface.
+    assert_eq!(menu::page_of_key("supersampling"), Some(menu::DISPLAY_PAGE));
+    assert_eq!(menu::page_of_key("f10_style"), Some(menu::INTERFACE_PAGE));
+    assert_eq!(menu::page_of_key("audio_volume"), Some(menu::AUDIO_PAGE));
+    assert_eq!(menu::page_names().len(), 11);
+    std::fs::remove_dir_all(folder).ok();
+}
+
+/// `f10_style` switches live between Tequila glass and Game monochrome style.
+#[test]
+fn f10_style_switches_live_in_native() {
+    let _one = settings::alone();
+    let folder = folder("f10-style-live");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[picture]\nf10_style = tequila\n").unwrap();
+    settings::load(file.clone());
+    assert_eq!(overlay::menu_style(), overlay::MenuStyle::Tequila);
+    settings::choose("f10_style", settings::named("f10_style", "game").unwrap()).unwrap();
+    assert_eq!(overlay::menu_style(), overlay::MenuStyle::Game);
+    settings::choose("f10_style", None).unwrap();
+    assert_eq!(overlay::menu_style(), overlay::MenuStyle::Tequila);
+    std::fs::remove_dir_all(folder).ok();
 }
 
 /// The panels say which Tequila this is.

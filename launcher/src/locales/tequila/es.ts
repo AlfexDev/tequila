@@ -692,4 +692,7 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Alterna entre Desactivado, Mini, Simple y Completo. La tecla ya no hace nada más en el juego. Desactivado: sin tecla.",
   "First-person key": "Tecla de primera persona",
   "Choose Off to free F7 for another action.": "Elige Desactivado para liberar F7 para otra acción.",
+  "Ray Tracing": "Trazado de rayos",
+  "F10 menu style": "Estilo del menú F10",
+  "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies immediately.": "Tequila: menú Liquid Glass translúcido (predeterminado). Game: estilo oscuro monocromo similar al menú de pausa y ajustes del juego. Se aplica de inmediato.",
 } satisfies Record<string, string>

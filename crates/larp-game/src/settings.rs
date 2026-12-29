@@ -111,6 +111,8 @@ pub enum Target {
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    /// How the F10 menu looks: Tequila's glass, or the game's own dark menu.
+    F10Style,
 }
 
 impl Target {
@@ -144,6 +146,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
+            Target::F10Style => Some("tequila"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
             Target::PanelOpacity => Some("80%"),
         }
@@ -182,7 +185,8 @@ impl Target {
             | Target::PanelScale
             | Target::PanelOpacity
             | Target::RainFix
-            | Target::PerfAlerts => false,
+            | Target::PerfAlerts
+            | Target::F10Style => false,
         }
     }
 }
@@ -632,6 +636,8 @@ const PANEL_SCALES: &[Choice] = &[
 
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
+/// `f10_style`: how the F10 menu looks.
+const F10_STYLES: &[Choice] = &[c("tequila", 0.0), c("game", 1.0)];
 
 /// Shares of the whole.
 const PERCENT: &[Choice] = &[
@@ -1313,6 +1319,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "f10_style",
+        page: Page::Picture,
+        label: "F10 menu style",
+        about: "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies at once.",
+        target: Target::F10Style,
+        choices: TitleChoices::Fixed(F10_STYLES),
+        when: When::Now,
+        env: Some("LARP_F10_STYLE"),
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1625,6 +1641,18 @@ mod tests {
         let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
         assert_eq!(at("panel_opacity"), at("panel_scale") + 1);
         assert_eq!(at("perf_alerts"), at("panel_opacity") + 1);
+    }
+
+    #[test]
+    fn f10_style_is_live_and_tequilas_glass_unless_asked() {
+        let def = SETTINGS.iter().find(|s| s.key == "f10_style").unwrap();
+        assert_eq!(def.target, Target::F10Style);
+        assert_eq!(def.target.layer_default(), Some("tequila"));
+        assert_eq!((def.when, def.env), (When::Now, Some("LARP_F10_STYLE")));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("tequila", 0.0), ("game", 1.0)]);
     }
 
     #[test]

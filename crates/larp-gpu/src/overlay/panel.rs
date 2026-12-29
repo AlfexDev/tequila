@@ -54,7 +54,7 @@ fn picture_controls_and_nr_status_fit_the_grid_and_glass_menu() {
         rows.push(Row { band: Band::Plain, spans: vec![span(1, text, Tone::Text)] });
     }
     rows.push(rule);
-    let panel = Panel { columns: 76, rows };
+    let panel = Panel { columns: 76, rows, tabs: Vec::new(), active_tab: 0 };
     for row in &panel.rows {
         let mut end = 0;
         for s in &row.spans {

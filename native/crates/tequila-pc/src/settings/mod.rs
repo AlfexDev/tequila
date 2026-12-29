@@ -655,7 +655,7 @@ fn tell(o: &Opt) {
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
-        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts | Target::OverlayMode | Target::OverlayKey | Target::FirstPersonKey) => crate::panels::tequila::settings_are(of, value),
+        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts | Target::F10Style | Target::OverlayMode | Target::OverlayKey | Target::FirstPersonKey) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
         // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
         // (Full-detail reflections are asked for once, before the engine runs: `engine::ultra`.)

@@ -192,6 +192,7 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
     if opt.def.target == Target::Language {
         let tag = to.map(|i| opt.def.choices[i].text);
         i18n::set_language(tag);
+        tequila_overlay::overlay::clear_perf_caches();
         if keep {
             menu::set_value(s, key, tag);
         }

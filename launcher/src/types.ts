@@ -3,7 +3,18 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced' | 'debug'
+export type SettingsTab =
+  | 'graphics'
+  | 'upscaling'
+  | 'raytracing'
+  | 'hdrfx'
+  | 'world'
+  | 'interface'
+  | 'sound'
+  | 'keybinds'
+  | 'game'
+  | 'advanced'
+  | 'debug'
 /** An output of Windows': its name for it, and the one people see. */
 export interface AudioOutput {
   id: string

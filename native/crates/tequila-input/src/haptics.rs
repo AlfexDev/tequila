@@ -132,7 +132,12 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
+/// Default output gain (dB) without PS5 feel (`Haptics_PS5_Gain` not patched).
 const DEFAULT_GAIN_DB: f32 = 8.0;
+/// Default output gain (dB) when PS5 feel patches `Haptics_PS5_Gain` (+20 dB):
+/// -6 dB brings the mix to +14 dB, matching the title's own `Haptics_PC_With_PS5_Controller_Gain`
+/// so continuous vehicle engine haptics don't clip and buzz on PC / Bluetooth actuators.
+const PS5_GAIN_DEFAULT_DB: f32 = -6.0;
 /// Safe clamp range for `LARP_HAPTICS_GAIN_DB` (dB).
 const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 
@@ -931,6 +936,22 @@ impl SpeakerResampler {
     }
 }
 
+/// Soft-knee headroom limiter for DualSense Bluetooth 0x32 samples:
+/// transparent below `KNEE` (0.75), smoothly curving toward +/-1.0 above it
+/// so loud continuous driving haptics don't hard-clip into square-wave buzz.
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.75;
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let abs = x.abs();
+    if abs <= KNEE {
+        return x;
+    }
+    let room = 1.0 - KNEE;
+    x.signum() * (KNEE + room * ((abs - KNEE) / room).tanh())
+}
+
 fn bluetooth_samples(
     band: &mut crate::band::Band,
     frames: &[[f32; 2]; BT_BLOCK],
@@ -940,17 +961,17 @@ fn bluetooth_samples(
     for (chunk, pair) in frames.chunks_exact(BT_STEP).zip(out.chunks_exact_mut(2)) {
         let mut last = [0.0; 2];
         for frame in chunk {
-            last = band.push([frame[0] * gain, frame[1] * gain]);
+            last = band.push([soft_limit(frame[0] * gain), soft_limit(frame[1] * gain)]);
         }
         for (sample, value) in pair.iter_mut().zip(last) {
-            *sample = (value * 127.0).round() as i8;
+            *sample = (value.clamp(-1.0, 1.0) * 127.0).round() as i8;
         }
     }
     out
 }
 
 fn default_gain_db(ps5_gain: bool) -> f32 {
-    if ps5_gain { 0.0 } else { DEFAULT_GAIN_DB }
+    if ps5_gain { PS5_GAIN_DEFAULT_DB } else { DEFAULT_GAIN_DB }
 }
 
 #[cfg(test)]
@@ -1325,9 +1346,9 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
 mod player {
     use super::{
         BACKLOG, BAND, BLUETOOTH_STREAMING, BT_BLOCK, BT_SPEAKER, BT_SPEAKER_BITRATE,
-        BT_SPEAKER_FRAME_MAX, BT_SPEAKER_FRAMES, BT_SPEAKER_TAIL, GAIN, Hum, LOG, RATE, ROUTED,
-        SPEAKER, SPEAKER_GAIN, STOPPING, SpeakerResampler, at_strength, bluetooth_samples, clear_rings,
-        interleave, lock, lock_speaker, motors, set_bt_speaker_live, set_playing,
+        BT_SPEAKER_FRAME_MAX, BT_SPEAKER_FRAMES, BT_SPEAKER_TAIL, BT_STEP, GAIN, Hum, LOG, RATE,
+        ROUTED, SPEAKER, SPEAKER_GAIN, STOPPING, SpeakerResampler, at_strength, bluetooth_samples,
+        clear_rings, interleave, lock, lock_speaker, motors, set_bt_speaker_live, set_playing,
     };
     use crate::band::Band;
     use crate::playstation::{BluetoothHaptics, bluetooth_audio_report, haptics_report};
@@ -1805,6 +1826,10 @@ mod player {
 
         let mut band = Band::new();
         let mut hum = Hum::default();
+        let gin = crate::gin_feel::enabled();
+        let mut gin_band = crate::gin_feel::Band::new();
+        let (mut rise, mut settle) = (crate::gin_feel::Rise::default(), crate::gin_feel::Rise::default());
+        let mut strength = crate::gin_feel::Strength::new(crate::gin_feel::boost());
         let mut resampler = SpeakerResampler::default();
         let mut frames = [[0f32; 2]; BT_BLOCK];
         let mut speaker_frames = [[0f32; 2]; BT_BLOCK];
@@ -1889,9 +1914,29 @@ mod player {
             };
             frames[got..].fill([0.0; 2]);
             at_strength(&mut frames[..got], crate::vibration::haptics_scale());
-            let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
-            hum.add(&mut frames, motors(), 1.0 / gain);
-            let samples = bluetooth_samples(&mut band, &frames, gain);
+            let mut gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+            let samples = if gin {
+                let boost = crate::gin_feel::boost();
+                let asked = motors();
+                let asked = [asked.0, asked.1];
+                let mut out = [0i8; crate::playstation::HAPTICS_SAMPLES];
+                for (chunk, pair) in frames.chunks_exact_mut(BT_STEP).zip(out.chunks_exact_mut(2)) {
+                    let mut last = [0.0; 2];
+                    for frame in chunk {
+                        let x = rise.push(frame.map(|v| v * gain));
+                        last = settle.push(strength.push(gin_band.push(x, asked), boost));
+                    }
+                    for (sample, value) in pair.iter_mut().zip(last) {
+                        *sample = (value.clamp(-1.0, 1.0) * 127.0).round() as i8;
+                    }
+                }
+                gain = 1.0;
+                let _ = gain;
+                out
+            } else {
+                hum.add(&mut frames, motors(), 1.0 / gain);
+                bluetooth_samples(&mut band, &frames, gain)
+            };
 
             let reset_log = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
             let mut speaker_peak = 0.0f32;
@@ -2076,15 +2121,26 @@ mod tests {
         for _ in 0..4 {
             last = bluetooth_samples(&mut band, &loud, 1.0);
         }
-        assert!(last.chunks_exact(2).all(|pair| pair[0] >= 126 && pair[1] <= -126));
+        // Soft-knee limiting at 1.0 yields ~0.94 (119/127) without hard clipping.
+        assert!(last.chunks_exact(2).all(|pair| pair[0] >= 115 && pair[1] <= -115));
         assert_eq!(BT_BLOCK, 512);
     }
 
     #[test]
-    fn with_the_ps5_gain_in_the_title_ours_defaults_to_unity() {
-        assert_eq!(default_gain_db(true), 0.0);
+    fn soft_limit_is_linear_below_knee_and_bounded_above() {
+        assert_eq!(soft_limit(0.0), 0.0);
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.75), -0.75);
+        let hot = soft_limit(2.0);
+        assert!(hot > 0.9 && hot < 1.0);
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn with_the_ps5_gain_in_the_title_ours_defaults_to_pc_dualsense_level() {
+        assert_eq!(default_gain_db(true), PS5_GAIN_DEFAULT_DB);
         assert_eq!(default_gain_db(false), DEFAULT_GAIN_DB);
-        assert_eq!(decibels_to_gain(None, default_gain_db(true)), 1.0);
+        assert!((decibels_to_gain(None, default_gain_db(true)) - 10f32.powf(PS5_GAIN_DEFAULT_DB / 20.0)).abs() < 1e-6);
         assert!((decibels_to_gain(Some("6"), default_gain_db(true)) - 10f32.powf(0.3)).abs() < 1e-6);
     }
 

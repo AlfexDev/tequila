@@ -12,7 +12,7 @@ mod fov;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{
-    Choice, LIVE_PICTURE, LiveControl, LivePicture, PRESENTATION_SETTINGS, Page,
+    Choice, LIVE_PICTURE, LiveControl, LivePicture, PRESENTATION_SETTINGS,
     PresentationTarget, Setting, Target, When,
 };
 use larp_gpu::dlss;
@@ -68,12 +68,31 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PICTURE_PAGE: usize = 0;
-const HDR_FX_PAGE: usize = 1;
-const UNTESTED_PAGE: usize = 2;
-const CONTROLS_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
+const DISPLAY_PAGE: usize = 0;
+const UPSCALING_PAGE: usize = 1;
+const RAY_TRACING_PAGE: usize = 2;
+const HDR_FX_PAGE: usize = 3;
+const CAMERA_WORLD_PAGE: usize = 4;
+const QUALITY_PAGE: usize = 5;
+const TEXTURES_LOD_PAGE: usize = 6;
+const INTERFACE_PAGE: usize = 7;
+const CONTROLS_PAGE: usize = 8;
+const PAGE_COUNT: usize = 9;
+const PAGE_NAMES: [&str; PAGE_COUNT] = [
+    "Display",
+    "Upscaling",
+    "Ray Tracing",
+    "HDR & FX",
+    "Camera & World",
+    "Quality",
+    "Textures & LOD",
+    "Interface",
+    "Controls",
+];
+
+fn panel_tabs() -> Vec<String> {
+    PAGE_NAMES.into_iter().map(str::to_owned).collect()
+}
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -242,7 +261,7 @@ impl Default for Menu {
         larp_game::settings::set_external_upscaler_query(|| dlss::wanted() && dlss::answers());
         Self {
             open: false,
-            page: PICTURE_PAGE,
+            page: DISPLAY_PAGE,
             cursor: [0; PAGE_COUNT],
             top: [0; PAGE_COUNT],
             edit: None,
@@ -264,16 +283,64 @@ impl Default for Menu {
     }
 }
 
-/// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
-fn picture_page(key: &str) -> usize {
-    match key {
+/// Explicit category assignment for Classic F10. Returns `None` for unknown keys.
+fn category_of_key(key: &str) -> Option<usize> {
+    Some(match key {
+        // Display
+        "resolution" | "display_mode" | "frame_rate" | "sync_interval" | "scaling_mode" => DISPLAY_PAGE,
+        // Upscaling
+        "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening"
+        | "frame_generation" | "frame_generator" | "reflex" | "frame_warp" | "frame_warp_reach"
+        | "neural_rendering" | "neural_rendering_scale" | "nr_intensity" | "nr_structure"
+        | "nr_tone" | "nr_skin" => UPSCALING_PAGE,
+        // Ray Tracing
+        "ray_reconstruction" | "beer_rr" | "full_reflections" | "rt_directional_shadows"
+        | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" => RAY_TRACING_PAGE,
+        // HDR & FX
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
-        | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
-        | "aim_vignette" | "dark_edges" | "heat_haze" | "yellow_filter" | "motion_blur" | "motion_blur_limit"
-        | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
-        _ => PICTURE_PAGE,
-    }
+        | "gamma" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze"
+        | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "taa"
+        | "rain_fix" => HDR_FX_PAGE,
+        // Camera & World
+        "first_person" | "first_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
+        | "texture_detail" => CAMERA_WORLD_PAGE,
+        // Quality
+        "desired_fps" | "graphics_quality_preset" | "directional_shadow_quality"
+        | "global_illumination_quality" | "lighting_quality" | "local_shadow_quality"
+        | "mirror_quality" | "particle_quality" | "reflection_quality"
+        | "subsurface_scatter_quality" | "tessellation" | "volumetrics_quality" | "water_quality"
+        | "async_compute_enabled" | "alpha_transmission" | "bvh_quality" | "decal_quality"
+        | "deepsurface_quality" | "directional_screen_space_shadow_quality" | "pom_quality"
+        | "shadow_alpha_shadow_quality" | "shadow_alpha_tinted_shadows" | "shadow_grass_shadows"
+        | "shadow_long_shadows" | "shadow_particle_shadows" | "shadow_soft_shadows"
+        | "sharpen_intensity" | "ssro_sample_count" | "transfer_queues_enabled"
+        | "volumetrics_lighting_quality" | "volumetrics_raymarch_resolution_unclamped"
+        | "water_lighting_quality" | "water_reflection_res_x" | "water_reflection_res_y"
+        | "water_reflection_ssr" | "water_simulation_quality"
+        | "water_surface_wave_sim_quality" | "water_tessellation_quality"
+        | "world_height_shadow_quality" | "map_msaa" | "vrs_enabled" | "timecycle_quality"
+        | "lens_flares_screen_res_div_exponent" => QUALITY_PAGE,
+        // Textures & LOD
+        "texture_quality" | "texture_streaming_quality" | "tex_lod_scale_global"
+        | "tex_lod_scale_mat_high" | "tex_lod_scale_mat_med" | "tex_lod_scale_mat_low"
+        | "tex_lod_scale_buildings" | "tex_lod_scale_objects" | "tex_lod_scale_hd"
+        | "tex_lod_scale_orphan_hd" | "tex_lod_scale_lod" | "tex_lod_scale_slod1"
+        | "tex_lod_scale_slod2" | "tex_lod_scale_slod3" | "tex_lod_scale_slod4"
+        | "max_tex_upgrades_per_frame" | "manual_mip_bias" | "ped_max_texture_quality"
+        | "ped_prop_max_texture_quality" | "vehicle_max_texture_quality" | "vehicle_hd_count"
+        | "vehicle_lod_bias" | "weapon_max_texture_quality" | "hair_gpu_memory_budget"
+        | "hair_simulation_quality" | "fur_display_quality" | "tree_quality"
+        | "tree_tessellation_enabled" | "imposter_quality" | "grass_lod" | "lod_scale"
+        | "small_cull_threshold" | "damage_models_enabled" | "decoration_resolution_shift" => TEXTURES_LOD_PAGE,
+        // Interface
+        "f10_style" | "panel_scale" | "panel_opacity" | "perf_alerts" => INTERFACE_PAGE,
+        _ => return None,
+    })
+}
+
+/// Split settings across the 9 Classic F10 categories. Unknown future keys default to Display.
+fn category_page(key: &str) -> usize {
+    category_of_key(key).unwrap_or(DISPLAY_PAGE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,10 +752,7 @@ fn on_page(s: &State, page: usize) -> Vec<Entry> {
         if def.at_launch() || def.ini_only() {
             continue;
         }
-        let target_page = match def.page {
-            Page::Picture => picture_page(def.key),
-            Page::Untested => UNTESTED_PAGE,
-        };
+        let target_page = category_page(def.key);
         if target_page != page {
             continue;
         }
@@ -1228,7 +1292,16 @@ fn act_on(s: &mut State, act: u32) {
     }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&entry) = list.get(at) else { return };
+    let Some(&entry) = list.get(at) else {
+        if s.menu.edit.is_none() {
+            if act & (LEFT | PREV_PAGE) != 0 {
+                s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+            } else if act & (RIGHT | NEXT_PAGE) != 0 {
+                s.menu.page = (page + 1) % PAGE_COUNT;
+            }
+        }
+        return;
+    };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let o = match entry {
@@ -1473,21 +1546,12 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    // Reserve two bracket columns per tab and one space after each.
-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
-    for (i, name) in PAGE_NAMES.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 1;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    row(Band::Title, title)
+    // Keep the legacy 76-col grid title bar compact; modern renderers use `Panel::tabs`.
+    let name = PAGE_NAMES.get(page).copied().unwrap_or("Settings");
+    let text = format!("[{name}]");
+    let width = text.chars().count() as u16 + 1;
+    let column = COLUMNS.saturating_sub(width);
+    row(Band::Title, vec![span(1, "Settings", Tone::Heading), span(column, text, Tone::Value)])
 }
 
 /// Where the `Limiter:` row's text starts: after its label, the text has
@@ -1705,7 +1769,7 @@ fn show_controls(s: &State) {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel { columns: COLUMNS, rows });
+    overlay::show(Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: CONTROLS_PAGE });
 }
 
 impl Visual {
@@ -1800,9 +1864,14 @@ fn show(s: &mut State) {
     rows.push(title_bar(page));
     rows.push(limiter_row());
     let about_page = match page {
-        PICTURE_PAGE => "Display, performance, upscaling, and world density.",
-        HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
-        UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
+        DISPLAY_PAGE => "Window mode, frame rate, and display scaling.",
+        UPSCALING_PAGE => "Upscalers, frame generation, latency, and neural rendering.",
+        RAY_TRACING_PAGE => "Ray reconstruction, full reflections, and ray-traced shadows.",
+        HDR_FX_PAGE => "HDR tone mapping, gamma, and screen effects.",
+        CAMERA_WORLD_PAGE => "First-person camera, draw distance, and world density.",
+        QUALITY_PAGE => "Engine lighting, shadows, reflections, water, and volumetrics.",
+        TEXTURES_LOD_PAGE => "Texture streaming, LOD scales, and per-asset limits.",
+        INTERFACE_PAGE => "F10 menu style, panel scale, opacity, and perf alerts.",
         _ => unreachable!("Controls has its own panel"),
     };
     rows.push(row(
@@ -2001,6 +2070,8 @@ fn show(s: &mut State) {
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
+        tabs: panel_tabs(),
+        active_tab: page,
     });
 }
 
@@ -2030,7 +2101,7 @@ mod tests {
     fn absent_renderer_controls_leave_saved_effects_and_title_rows_alone() {
         let s = menu_with_options();
         assert!(matches!(s.menu.vignette, Vignette::LaunchOnly));
-        for page in [PICTURE_PAGE, HDR_FX_PAGE] {
+        for page in [DISPLAY_PAGE, UPSCALING_PAGE, RAY_TRACING_PAGE, HDR_FX_PAGE, CAMERA_WORLD_PAGE, INTERFACE_PAGE] {
             assert!(
                 on_page(&s, page)
                     .iter()
@@ -2051,47 +2122,46 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let visible = |page| {
-            larp_game::settings::SETTINGS.iter()
-                .filter(|def| def.page == page && !def.at_launch() && !def.ini_only())
-                .map(|def| def.key)
-                .collect::<Vec<_>>()
-        };
-        let picture = keys(PICTURE_PAGE);
-        let fx = keys(HDR_FX_PAGE);
-        let mut actual = [picture.as_slice(), fx.as_slice()].concat();
-        let mut expected = visible(Page::Picture);
+        let visible_all: Vec<_> = larp_game::settings::SETTINGS
+            .iter()
+            .filter(|def| !def.at_launch() && !def.ini_only())
+            .map(|def| def.key)
+            .collect();
+        let mut actual = Vec::new();
+        for page in 0..CONTROLS_PAGE {
+            actual.extend(keys(page));
+        }
+        let mut expected = visible_all.clone();
         actual.sort_unstable();
         expected.sort_unstable();
         assert_eq!(actual, expected);
         assert!(actual.windows(2).all(|pair| pair[0] != pair[1]));
-        assert_eq!(keys(UNTESTED_PAGE), visible(Page::Untested));
         assert!(keys(CONTROLS_PAGE).is_empty());
 
-        assert!(picture.starts_with(&["display_mode", "frame_rate", "upscaler", "upscaler_mode"]));
-        assert!(!picture.iter().any(|key| key.starts_with("hdr")));
-        for key in ["ray_reconstruction", "frame_generation", "reflex"] {
-            assert!(picture[..VISIBLE].contains(&key), "{key}");
-        }
-        assert!(fx.starts_with(&[
-            "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white",
-        ]));
-        for key in [
-            "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
-            "aim_vignette", "dark_edges", "heat_haze", "yellow_filter", "motion_blur", "motion_blur_limit",
-            "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
-            "panel_scale", "perf_alerts",
-        ] {
-            assert!(fx.contains(&key), "{key}");
-        }
-        assert_eq!(picture_page("future_picture_option"), PICTURE_PAGE);
+        // No visible setting is unmapped.
+        let unmapped: Vec<_> = visible_all
+            .iter()
+            .copied()
+            .filter(|k| category_of_key(k).is_none())
+            .collect();
+        assert!(unmapped.is_empty(), "unmapped Classic settings: {unmapped:?}");
+
+        assert!(keys(DISPLAY_PAGE).contains(&"display_mode"));
+        assert!(keys(UPSCALING_PAGE).contains(&"upscaler_mode"));
+        assert!(keys(RAY_TRACING_PAGE).contains(&"ray_reconstruction"));
+        assert!(keys(HDR_FX_PAGE).contains(&"hdr"));
+        assert!(keys(CAMERA_WORLD_PAGE).contains(&"first_person_fov"));
+        assert!(keys(QUALITY_PAGE).contains(&"lighting_quality"));
+        assert!(keys(TEXTURES_LOD_PAGE).contains(&"texture_streaming_quality"));
+        assert!(keys(INTERFACE_PAGE).contains(&"f10_style"));
+        assert_eq!(category_page("future_picture_option"), DISPLAY_PAGE);
     }
 
     fn visual_controls_fit_beside_their_saved_settings() {
         let s = menu_with_options();
         for (page, key, visuals) in [
             (
-                PICTURE_PAGE,
+                RAY_TRACING_PAGE,
                 "ray_reconstruction",
                 &[Visual::RrMode, Visual::RrPreset][..],
             ),
@@ -2241,13 +2311,13 @@ mod tests {
             .find(|o| o.def.target == Target::UpscalerScale)
             .unwrap()
             .wanted;
-        select(&mut s, PICTURE_PAGE, Entry::Visual(Visual::RrMode));
+        select(&mut s, RAY_TRACING_PAGE, Entry::Visual(Visual::RrMode));
         act_on(&mut s, LEFT);
         assert_eq!(s.menu.rr_mode, None);
         act_on(&mut s, CONFIRM);
         assert_eq!(Visual::RrMode.text(&s.menu, None), "ultra performance");
         for label in ["auto", "D", "E", "F", "Launch default"] {
-            select(&mut s, PICTURE_PAGE, Entry::Visual(Visual::RrPreset));
+            select(&mut s, RAY_TRACING_PAGE, Entry::Visual(Visual::RrPreset));
             act_on(&mut s, RIGHT);
             act_on(&mut s, CONFIRM);
             assert_eq!(Visual::RrPreset.text(&s.menu, None), label);
@@ -2328,49 +2398,46 @@ mod tests {
 
     #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
-        for page in 0..names.len() {
+        for page in 0..PAGE_COUNT {
             let title = title_bar(page);
-            assert_eq!(title.spans.len(), names.len() + 1);
+            assert_eq!(title.spans.len(), 2);
             assert_eq!(title.spans[0].text, "Settings");
+            assert_eq!(title.spans[1].text, format!("[{}]", PAGE_NAMES[page]));
+            assert_eq!(title.spans[1].tone, Tone::Value);
             let mut end = 0;
             for span in &title.spans {
                 assert!(span.column > end, "{span:?}");
                 end = span.column + span.text.chars().count() as u16;
                 assert!(end < COLUMNS, "{span:?}");
             }
-            for (i, name) in names.iter().enumerate() {
-                let tab = &title.spans[i + 1];
-                if i == page {
-                    assert_eq!(tab.text, format!("[{name}]"));
-                    assert_eq!(tab.tone, Tone::Value);
-                } else {
-                    assert_eq!(tab.text.trim(), *name);
-                    assert_eq!(tab.tone, Tone::Dim);
-                }
-            }
         }
+        assert_eq!(panel_tabs().len(), PAGE_COUNT);
     }
 
     #[test]
     fn page_keys_and_arrows_wrap_and_preserve_scroll_positions() {
         let mut s = menu_with_options();
         assert_eq!(s.menu.page, 0);
-        for page in 0..4 {
+        for page in 0..PAGE_COUNT {
             assert_eq!(s.menu.page, page);
             assert_eq!((s.menu.cursor[page], s.menu.top[page]), (0, 0));
+            let count = if page == CONTROLS_PAGE { control_rows().len() } else { on_page(&s, page).len() };
             act_on(&mut s, UP);
-            assert!(s.menu.top[page] > 0);
+            if count > VISIBLE {
+                assert!(s.menu.top[page] > 0, "page {page} ({}) should scroll", PAGE_NAMES[page]);
+            }
             act_on(&mut s, NEXT_PAGE);
         }
         assert_eq!(s.menu.page, 0);
         let positions = (s.menu.cursor, s.menu.top);
+        let prev_order: Vec<_> = (0..PAGE_COUNT).rev().collect();
+        let next_order: Vec<_> = (1..PAGE_COUNT).chain([0]).collect();
         for (action, order) in [
-            (PREV_PAGE, [3, 2, 1, 0]),
-            (RIGHT, [1, 2, 3, 0]),
-            (LEFT, [3, 2, 1, 0]),
+            (PREV_PAGE, prev_order.as_slice()),
+            (RIGHT, next_order.as_slice()),
+            (LEFT, prev_order.as_slice()),
         ] {
-            for page in order {
+            for &page in order {
                 act_on(&mut s, action);
                 assert_eq!(s.menu.page, page);
                 assert_eq!((s.menu.cursor, s.menu.top), positions);
@@ -2379,27 +2446,20 @@ mod tests {
     }
 
     #[test]
-    fn fov_slider_activates_only_on_hdr_fx_while_its_row_is_visible() {
+    fn fov_slider_activates_only_on_camera_world_while_its_row_is_visible() {
         let mut s = menu_with_options();
         show(&mut s);
         assert!(s.menu.slider.is_none());
-        act_on(&mut s, NEXT_PAGE);
+        s.menu.page = CAMERA_WORLD_PAGE;
         show(&mut s);
-        assert_eq!(s.menu.page, HDR_FX_PAGE);
+        assert_eq!(s.menu.page, CAMERA_WORLD_PAGE);
         assert!(s.menu.slider.is_some());
-        let row = on_page(&s, HDR_FX_PAGE)
+        let row = on_page(&s, CAMERA_WORLD_PAGE)
             .iter()
             .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.target == Target::FirstPersonFov))
             .unwrap();
-        // Wrapping to the last row scrolls the slider out of mouse reach.
-        act_on(&mut s, UP);
-        show(&mut s);
-        assert!(s.menu.top[HDR_FX_PAGE] > row);
-        assert!(s.menu.slider.is_none());
-        act_on(&mut s, DOWN);
-        for _ in 0..row {
-            act_on(&mut s, DOWN);
-        }
+        // Navigating away from Camera & World deactivates the slider.
+        s.menu.cursor[CAMERA_WORLD_PAGE] = row;
         act_on(&mut s, CONFIRM);
         show(&mut s);
         assert!(s.menu.slider.is_some() && s.menu.edit.is_some());
@@ -2409,7 +2469,7 @@ mod tests {
         assert!(s.menu.slider.is_none());
         act_on(&mut s, PREV_PAGE);
         show(&mut s);
-        assert_eq!(s.menu.cursor[HDR_FX_PAGE], row);
+        assert_eq!(s.menu.cursor[CAMERA_WORLD_PAGE], row);
         assert!(s.menu.slider.is_some());
         overlay::hide();
     }
@@ -2592,7 +2652,7 @@ mod tests {
         // Redraw an in-memory settings row without loading live bindings.
         s.opts = crate::settings::options(&s.path, &s.file);
         s.opts.retain(|o| o.def.key == "reflection_quality");
-        s.menu.page = UNTESTED_PAGE;
+        s.menu.page = QUALITY_PAGE;
         s.menu.edit = Some(0);
         assert!(poll_back(&mut s, PAD_BACK));
         assert!(s.menu.open && s.menu.edit.is_none());
@@ -2833,12 +2893,13 @@ mod tests {
                 let mut guard = state();
                 let s = guard.as_mut().unwrap();
                 s.live = true;
-                s.menu.page = UNTESTED_PAGE;
-                let rows = on_page(s, UNTESTED_PAGE);
+                let page = category_page(key);
+                s.menu.page = page;
+                let rows = on_page(s, page);
                 let row = rows.iter()
                     .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.key == key))
                     .unwrap();
-                s.menu.cursor[UNTESTED_PAGE] = row;
+                s.menu.cursor[page] = row;
                 act_on(s, CONFIRM);
                 for &action in actions {
                     act_on(s, action);
@@ -2925,7 +2986,7 @@ mod tests {
         let i = s.opts.iter().position(|o| o.def.target == Target::UpscalerScale).unwrap();
         s.opts[i].env = None;
         let def = s.opts[i].def;
-        assert!(on_page(&s, PICTURE_PAGE).contains(&Entry::Saved(i)));
+        assert!(on_page(&s, UPSCALING_PAGE).contains(&Entry::Saved(i)));
         assert!(wrap(def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
         assert!(def.label.len() < usize::from(VALUE_AT - LABEL_AT));
         for (profile, label) in [
@@ -2994,7 +3055,7 @@ mod tests {
         let scale = find(Target::NeuralRenderingScale);
         for index in [on, scale] {
             let opt = &s.opts[index];
-            assert!(on_page(&s, PICTURE_PAGE).contains(&Entry::Saved(index)));
+            assert!(on_page(&s, UPSCALING_PAGE).contains(&Entry::Saved(index)));
             assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
             assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
             assert_eq!(opt.when(false), When::Now);

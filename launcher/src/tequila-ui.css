@@ -1292,6 +1292,7 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
 .engine-state,
 .mfg-status,
 .exp-badge,
+.native-badge,
 .teq-engine-badge,
 .readiness-pill,
 .runtime-tag,
@@ -1400,10 +1401,16 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   white-space: normal;
 }
 
-.exp-badge {
+.exp-badge,
+.native-badge {
   min-height: 20px;
   padding: 1px 8px;
   font-size: 11.5px;
+}
+
+.native-badge {
+  --tone: var(--accent-ink);
+  --tone-fill: var(--accent-soft);
 }
 
 .btn .exp-badge {
@@ -2238,7 +2245,7 @@ button.fact-item:hover {
   flex: 0 1 auto;
   gap: 0;
   min-width: 0;
-  margin: 0 0 0 -14px;
+  margin: 0 0 0 -10px;
   overflow: auto hidden;
   border: 0;
   scrollbar-width: none;
@@ -2252,11 +2259,11 @@ button.fact-item:hover {
   position: relative;
   flex: none;
   height: 42px;
-  padding: 0 14px;
+  padding: 0 10px;
   border: 0;
   background: none;
   color: var(--text-2);
-  font: 700 11.5px/1 var(--font-display);
+  font: 700 11px/1 var(--font-display);
   letter-spacing: 0.12em;
   text-transform: uppercase;
   white-space: nowrap;

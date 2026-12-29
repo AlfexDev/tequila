@@ -52,10 +52,7 @@ fn is_output_name(name: &str) -> bool {
 
 fn file_settings() -> impl Iterator<Item = FileSetting> {
     use title::{Choice, TitleChoices};
-    SETTINGS.iter().filter(|s| !s.ini_only()).map(|s| FileSetting {
-        key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
-        default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
-    }).chain([
+    let core = [
         // The native version's own row, by its key and choices (`ray_tracing` in its F10 menu).
         FileSetting {
             key: "ray_tracing", page: Page::Picture, label: "Ray Tracing",
@@ -81,7 +78,510 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
-    ]).chain(overlay()).chain(sound())
+        FileSetting {
+            key: "f10_style", page: Page::Picture, label: "F10 menu style",
+            about: "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies immediately.",
+            choices: TitleChoices::Fixed(&[Choice { text: "tequila", value: 0.0 }, Choice { text: "game", value: 1.0 }]),
+            default_detail: Some("tequila"), at_launch: false, free: None,
+        },
+        // Presentation settings (`crates/larp-game/src/settings.rs::PRESENTATION_SETTINGS`)
+        // that are active in Native F10 (`rr_mode` is retired and listed in `LEGACY_DEAD`).
+        FileSetting {
+            key: "rr_preset", page: Page::Picture, label: "Ray Reconstruction preset",
+            about: "The model Ray Reconstruction works with. Auto: E, and F for Performance and Ultra Performance where the driver has it.",
+            choices: TitleChoices::Fixed(&[
+                Choice { text: "auto", value: 0.0 },
+                Choice { text: "d", value: 4.0 },
+                Choice { text: "e", value: 5.0 },
+                Choice { text: "f", value: 6.0 },
+            ]),
+            default_detail: Some("auto"), at_launch: false, free: None,
+        },
+        FileSetting {
+            key: "exposure", page: Page::Picture, label: "Exposure (EV)",
+            about: "Makes the finished picture brighter or darker, not the interface over it (-2.0 to +2.0 EV).",
+            choices: TitleChoices::Fixed(&[
+                Choice { text: "-2.0", value: -2.0 },
+                Choice { text: "-1.5", value: -1.5 },
+                Choice { text: "-1.0", value: -1.0 },
+                Choice { text: "-0.75", value: -0.75 },
+                Choice { text: "-0.5", value: -0.5 },
+                Choice { text: "-0.25", value: -0.25 },
+                Choice { text: "0.0", value: 0.0 },
+                Choice { text: "+0.25", value: 0.25 },
+                Choice { text: "+0.5", value: 0.5 },
+                Choice { text: "+0.75", value: 0.75 },
+                Choice { text: "+1.0", value: 1.0 },
+                Choice { text: "+1.5", value: 1.5 },
+                Choice { text: "+2.0", value: 2.0 },
+            ]),
+            default_detail: Some("0.0 EV"), at_launch: false, free: None,
+        },
+    ];
+    // Guard against duplicates when another branch adds the same key (e.g. `f10_style`) to `SETTINGS`.
+    let extras = core
+        .into_iter()
+        .chain(native_upscaling())
+        .chain(native_ray_tracing())
+        .chain(native_picture_and_effects())
+        .chain(native_display_and_system())
+        .chain(overlay())
+        .chain(sound())
+        .filter(|def| !SETTINGS.iter().any(|s| s.key == def.key));
+    SETTINGS.iter().filter(|s| !s.ini_only()).map(|s| FileSetting {
+        key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
+        default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
+    }).chain(extras)
+}
+
+macro_rules! scene_levels {
+    ($($n:literal),+) => {
+        const DARKENING_CHOICES: &[title::Choice] = &[
+            title::Choice { text: "custom", value: -1.0 },
+            title::Choice { text: "0%", value: 0.0 },
+            $(title::Choice { text: concat!($n, "%"), value: $n as f64 / 100.0 }),+
+        ];
+        const TEMPERATURE_CHOICES: [title::Choice; 201] = {
+            let mut choices = [title::Choice { text: "0%", value: 0.0 }; 201];
+            $(
+                choices[100 - $n] = title::Choice { text: concat!("-", $n, "%"), value: -($n as f64) / 100.0 };
+                choices[100 + $n] = title::Choice { text: concat!("+", $n, "%"), value: $n as f64 / 100.0 };
+            )+
+            choices
+        };
+    };
+}
+scene_levels!(
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+    51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
+    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100
+);
+
+/// Upscaling, FSR 4 and DLSS 5 neural rendering rows that only the native version keeps.
+fn native_upscaling() -> [FileSetting; 4] {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+    const DLSS_PRESETS: &[Choice] = &[c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0)];
+    const NR_PASSES: &[Choice] = &[
+        c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0),
+        c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0),
+    ];
+    const NR_COLOR_TONE: &[Choice] = &[
+        c("0%", 0.0), c("5%", 0.05), c("10%", 0.1), c("15%", 0.15), c("20%", 0.2), c("25%", 0.25), c("30%", 0.3),
+        c("35%", 0.35), c("40%", 0.4), c("45%", 0.45), c("50%", 0.5), c("55%", 0.55), c("60%", 0.6), c("65%", 0.65),
+        c("70%", 0.7), c("75%", 0.75), c("80%", 0.8), c("85%", 0.85), c("90%", 0.9), c("95%", 0.95), c("100%", 1.0),
+    ];
+    [
+        native(
+            "dlss_preset",
+            "DLSS model",
+            "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",
+            DLSS_PRESETS,
+            "m, k on RTX 20 and 30",
+        ),
+        native(
+            "fsr4_int8",
+            "FSR 4 INT8 model",
+            "FSR with your own amd_fidelityfx_upscaler_dx12.dll from the folder fsr4-int8 beside settings.ini in the place of AMD's. Applies at the next launch.",
+            SWITCH,
+            "off",
+        ),
+        native(
+            "nr_passes",
+            "NR Passes",
+            "Run DLSS 5 on its own result up to ten times. Each pass costs GPU time and memory. Changing the count reloads the model.",
+            NR_PASSES,
+            "1",
+        ),
+        native(
+            "nr_color_tone",
+            "NR Color Tone",
+            "Blend in DLSS 5 colors. At 0% only light and detail change. Below 100% this adds a color pass and may reload the model.",
+            NR_COLOR_TONE,
+            "100%",
+        ),
+    ]
+}
+
+/// Ray tracing & fallback lighting rows that only the native version keeps.
+fn native_ray_tracing() -> [FileSetting; 11] {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+    const HW_BUILD: &[Choice] = &[c("card", 1.0)];
+    const HW_TRIANGLES: &[Choice] = &[c("on", 1.0)];
+    const HW_COMPACT: &[Choice] = &[c("title", 1.0)];
+    const SHADOW_LIFT: &[Choice] = &[
+        c("off", 0.0), c("10%", 0.03), c("20%", 0.06), c("30%", 0.09), c("40%", 0.12), c("50%", 0.15),
+        c("60%", 0.18), c("70%", 0.21), c("80%", 0.24), c("90%", 0.27), c("100%", 0.3),
+    ];
+    const LIGHT_ESTIMATE: &[Choice] = &[c("0.8", 0.8), c("1", 1.0), c("0.5", 0.5), c("off", 0.0)];
+    const NEUTRAL_PROBE: &[Choice] = &[c("off", 0.0), c("on", 0.3)];
+    const FOG_CAP: &[Choice] = &[c("1", 1.0), c("0.5", 0.5), c("0.6", 0.6), c("0.75", 0.75), c("1.5", 1.5), c("2", 2.0), c("no cap", 0.0)];
+    const MIRROR_LIGHT: &[Choice] = &[c("1", 1.0), c("off", 0.0), c("2", 2.0), c("4", 4.0)];
+    [
+        native(
+            "hw_rt_host",
+            "RT build (hardware)",
+            "The card's own builder, in memory of its own. There is no other way in this program.",
+            HW_BUILD,
+            "card",
+        ),
+        native(
+            "hw_rt_positions",
+            "RT hit triangles (HW)",
+            "Programs always find the triangles that rays hit. There is no other way in this program.",
+            HW_TRIANGLES,
+            "on",
+        ),
+        native(
+            "hw_rt_compact",
+            "RT compaction (HW)",
+            "Structures are made smaller when the title asks for it. There is no other way in this program.",
+            HW_COMPACT,
+            "title",
+        ),
+        native(
+            "distant_rt_shadows",
+            "Distant RT shadows",
+            "Off: far lights throw no shadows by rays, which is a little faster.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "shadow_lift",
+            "Gray shadow lift",
+            "Makes the dark parts of the finished picture lighter; bright ones and the interface stay. In HDR black stays black as well.",
+            SHADOW_LIFT,
+            "off",
+        ),
+        native(
+            "water_light",
+            "Water light",
+            "Off: no light in the depth of water, which is darker and bluer then, and a little faster.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "light_estimate",
+            "Light estimate",
+            "Puts an estimate where rays would find the light of walls and floors. More is brighter in the shade; off, rooms are dark. Only with ray tracing off.",
+            LIGHT_ESTIMATE,
+            "0.8",
+        ),
+        native(
+            "neutral_probe",
+            "Neutral probe light",
+            "The same faint grey light everywhere in place of the light estimate. Only with ray tracing off.",
+            NEUTRAL_PROBE,
+            "off",
+        ),
+        native(
+            "reflection_estimate",
+            "Reflection estimate",
+            "Reflections show an estimate of what is around. Its colours are rough. Only with ray tracing off.",
+            SWITCH,
+            "off",
+        ),
+        native(
+            "fog_cap",
+            "Fog brightness cap",
+            "The most fog and haze are lit, as a multiple of the light around. Less is less glow. Needs the light estimate. Only with ray tracing off.",
+            FOG_CAP,
+            "1",
+        ),
+        native(
+            "mirror_light",
+            "Mirror light",
+            "Lights the room in mirrors, which is black otherwise. More is brighter. Needs the light estimate. Only with ray tracing off.",
+            MIRROR_LIGHT,
+            "1",
+        ),
+    ]
+}
+
+/// HDR, color, effects & weather rows that only the native version keeps.
+fn native_picture_and_effects() -> [FileSetting; 7] {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+    const WEATHER: &[Choice] = &[c("game", 0.0), c("rain", 1.0), c("varied", 2.0)];
+    const HDR_BRIGHTNESS_MULT: &[Choice] = &[
+        c("0.25x", 0.25), c("0.50x", 0.5), c("0.75x", 0.75), c("0.875x", 0.875),
+        c("1.00x", 1.0), c("1.125x", 1.125), c("1.25x", 1.25), c("1.50x", 1.5),
+        c("1.75x", 1.75), c("2.00x", 2.0), c("2.50x", 2.5), c("3.00x", 3.0),
+        c("3.50x", 3.5), c("4.00x", 4.0),
+    ];
+    const HDR_PEAK_NITS: &[Choice] = &[
+        c("Display", 0.0), c("400", 400.0), c("500", 500.0), c("600", 600.0),
+        c("700", 700.0), c("800", 800.0), c("900", 900.0), c("1000", 1000.0),
+        c("1200", 1200.0), c("1400", 1400.0), c("1500", 1500.0), c("1600", 1600.0),
+        c("2000", 2000.0), c("3000", 3000.0), c("4000", 4000.0), c("10000", 10000.0),
+    ];
+    [
+        native(
+            "hdr_brightness_multiplier",
+            "HDR Brightness Multiplier",
+            "Scale HDR scene exposure from 0.25x to 4x. HUD brightness stays the same.",
+            HDR_BRIGHTNESS_MULT,
+            "1.00x",
+        ),
+        native(
+            "hdr_peak_nits",
+            "HDR Peak Nits",
+            "The brightest the game makes its HDR picture for. Display follows the peak the screen reports. Applies at the next launch.",
+            HDR_PEAK_NITS,
+            "Display",
+        ),
+        native(
+            "color_temperature",
+            "Color temperature",
+            "Cool the scene toward blue or warm it toward yellow. At 0% the colors are unchanged. The separate interface keeps its own colors.",
+            &TEMPERATURE_CHOICES,
+            "0%",
+        ),
+        native(
+            "darkening_strength",
+            "Screen darkening strength",
+            "Scale dark edges and the screen overlay together. Reset to custom to follow their individual switches.",
+            DARKENING_CHOICES,
+            "custom",
+        ),
+        native(
+            "screen_overlay",
+            "Screen overlay",
+            "Off: no texture is laid over the whole picture.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "lens_flare",
+            "Lens flare",
+            "Off: the sun and lamps make no flares in the lens.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "weather",
+            "Weather",
+            "Rain: wet weathers bring rain that falls. Varied: every weather in turn too, seasons and story not followed. Applies at the next launch.",
+            WEATHER,
+            "game",
+        ),
+    ]
+}
+
+/// Display, camera, overlay, world & system rows that only the native version keeps.
+fn native_display_and_system() -> [FileSetting; 24] {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+    const MIP_BIASES: &[Choice] = &[
+        c("off", 0.0), c("stable", 102.0), c("auto", 100.0), c("auto-soft", 101.0),
+        c("-3", -3.0), c("-2.75", -2.75), c("-2.5", -2.5), c("-2.25", -2.25),
+        c("-2", -2.0), c("-1.75", -1.75), c("-1.5", -1.5), c("-1.25", -1.25),
+        c("-1", -1.0), c("-0.75", -0.75), c("-0.5", -0.5), c("-0.25", -0.25),
+        c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0),
+    ];
+    const LEAVE_OUT: &[Choice] = &[c("run", 1.0), c("left out", 0.0)];
+    const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
+    const HUD_PLACEMENT: &[Choice] = &[c("centered", 0.0), c("screen edges", 1.0)];
+    const HUD_SCALE: &[Choice] = &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)];
+    // Numeric values (not `#1`) so `#` is never stripped as an inline INI comment by either parser.
+    const ADAPTERS: &[Choice] = &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)];
+    const PACE: &[Choice] = &[c("off", 0.0), c("auto", -1.0), c("1", 1.0), c("2", 2.0), c("4", 4.0)];
+    const SKIP_INTRO: &[Choice] = &[c("off", 0.0), c("on", 1.0), c("all", 2.0)];
+    const DARK_TITLE: &[Choice] = &[c("off", 0.0), c("on", 1.0), c("auto", 2.0)];
+    const PAUSE_IDLE: &[Choice] = &[c("off", 0.0), c("1 min", 60.0), c("5 min", 300.0)];
+    const SHOT_FOLDER: &[Choice] = &[c("tequila", 0.0), c("pictures", 1.0), c("captures", 2.0)];
+    const DSP_GAIN: &[Choice] = &[c("100%", 1.0), c("150%", 1.5), c("200%", 2.0), c("300%", 3.0), c("400%", 4.0)];
+    const ASPECTS: &[Choice] = &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0)];
+    const SUPERSAMPLING: &[Choice] = &[c("off", 0.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)];
+    const PRELOAD_WORKERS: &[Choice] = &[
+        c("auto", 0.0), c("1", 1.0), c("2", 2.0), c("4", 4.0), c("6", 6.0),
+        c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0),
+    ];
+    const PAD_FP: &[Choice] = &[c("off", 0.0), c("square_dpad_down", 1.0), c("stick_clicks", 2.0), c("steam_grip", 3.0)];
+    [
+        native(
+            "aspect_ratio",
+            "Aspect ratio",
+            "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440. Applies at the next launch.",
+            ASPECTS,
+            "16:9",
+        ),
+        native(
+            "supersampling",
+            "Supersampling",
+            "Draws a larger picture than the Resolution and brings it down to it. Only up to 3840x2160 (2560x1440 on Series S): 1.5 at 2560x1440, 2 at 1920x1080. Applies at the next launch.",
+            SUPERSAMPLING,
+            "off",
+        ),
+        native(
+            "stretch",
+            "Stretch",
+            "Fills a window of another shape with the picture, in place of black beside it.",
+            SWITCH,
+            "off",
+        ),
+        native(
+            "pause_bars",
+            "Black bars beside the pause menu",
+            "On a picture wider than 16:9: black beside the pause menu and the map, in place of the world.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "cutscene_bars",
+            "Black bars in cutscenes",
+            "The game's black bars above and below its cutscenes.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "adapter",
+            "Graphics card",
+            "Which card draws the game, by its place in the PC's list of cards; another takes over if it cannot. Applies at the next launch.",
+            ADAPTERS,
+            "Windows' choice",
+        ),
+        native(
+            "pace",
+            "Frame pacing",
+            "Each frame stays for the same number of screen refreshes. Auto: for as few as the PC keeps up with.",
+            PACE,
+            "off",
+        ),
+        native(
+            "dark_title",
+            "Dark title bar",
+            "The window's title bar; auto is as Windows has its apps.",
+            DARK_TITLE,
+            "auto",
+        ),
+        native(
+            "skip_intro",
+            "Skip intro videos",
+            "On leaves out the videos before the menu; all leaves out the menu's moving pictures as well.",
+            SKIP_INTRO,
+            "off",
+        ),
+        native(
+            "skip_start",
+            "Skip start screen",
+            "Presses A for you every two seconds until the world is there.",
+            SWITCH,
+            "off",
+        ),
+        native(
+            "keep_awake",
+            "Keep screen on",
+            "The screen stays on while the game runs.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "pause_idle",
+            "Idle power saver",
+            "Paused and not touched for this long, the game goes at 5 frames a second until you touch something.",
+            PAUSE_IDLE,
+            "off",
+        ),
+        native(
+            "record_side",
+            "Render thread priority boost",
+            "The threads that draw go before the game's other workers. Off: as the game ranks them. Applies at the next launch.",
+            SWITCH,
+            "on",
+        ),
+        native(
+            "screenshot_folder",
+            "Screenshot folder",
+            "Where pictures of the screen go: beside your saves, in Pictures, or in Videos/Captures.",
+            SHOT_FOLDER,
+            "tequila",
+        ),
+        native(
+            "dsp_gain",
+            "World speaker volume",
+            "How loud the echo of rooms and the world's loudspeakers is.",
+            DSP_GAIN,
+            "100%",
+        ),
+        native(
+            "preload_workers",
+            "Precompile workers",
+            "How many threads compile shaders before the game starts. Auto: all of the processor's but two. Applies at the next launch.",
+            PRELOAD_WORKERS,
+            "auto",
+        ),
+        native(
+            "mip_bias",
+            "Texture LOD bias",
+            "Below 0 surfaces are sharper and may flicker. Stable follows the upscaler's render size where the title has not asked for sharper ones itself; auto goes one level further than the render size, auto-soft does not. Applies at the next launch.",
+            MIP_BIASES,
+            "stable",
+        ),
+        native(
+            "leave_out",
+            "Heap defrag and heat haze",
+            "Left out: neither the heap's defragmentation nor the shimmering air run. For tests.",
+            LEAVE_OUT,
+            "run",
+        ),
+        native(
+            "nvapi_cvv",
+            "NVAPI CPU-Visible VRAM (CVV)",
+            "For an NVIDIA card with Resizable BAR where Windows has no memory of the card the processor writes (RTX 20, or Windows before 11 24H2): NVIDIA's driver gives it. Changes nothing where Windows has it. Applies at the next launch.",
+            SWITCH,
+            "off",
+        ),
+        native(
+            "hud_placement",
+            "HUD placement",
+            "Experimental: where the radar is on a picture wider than 16:9, beside the rest of the interface or at the screen's edge.",
+            HUD_PLACEMENT,
+            "centered",
+        ),
+        native(
+            "hud_scale",
+            "HUD scale",
+            "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160 with LARP_UI_PLANE_4K=0, where the engine draws the interface into the picture itself.",
+            HUD_SCALE,
+            "100%",
+        ),
+        native(
+            "panel_side",
+            "F9 panel side",
+            "Put the F9 performance overlay in the top left (the default) or the top right corner of the screen.",
+            PANEL_SIDES,
+            "left",
+        ),
+        native(
+            "pad_first_person",
+            "First-person shortcut",
+            "Switch camera for this session. A full trigger keeps both chords free for aiming. Steam Grip uses the upper right paddle.",
+            PAD_FP,
+            "off",
+        ),
+        native(
+            "camera_notice",
+            "Camera switch notice",
+            "Show First person or Third person when switching views with F7 or the controller shortcut.",
+            SWITCH,
+            "on",
+        ),
+    ]
 }
 
 /// The performance overlay's mode and key and the camera's key, which only the native version keeps. (After VK v0.9.1's `perf_overlay`, `panel_key`
@@ -1612,5 +2112,123 @@ mod tests {
             assert_eq!(read.get("hdr").map(String::as_str), Some(mode), "{written}");
         }
         assert!(rewrite("", &Values::from([("hdr".into(), "3".into())])).is_err());
+    }
+
+    #[test]
+    fn every_native_f10_setting_is_registered_with_no_duplicates() {
+        let mut seen = HashSet::new();
+        for def in file_settings() {
+            assert!(seen.insert(def.key), "duplicate setting key in file_settings(): {}", def.key);
+        }
+        let native = include_str!("../../../native/crates/larp-game/src/settings.rs");
+        let table = native
+            .split_once("pub const SETTINGS: &[Setting] = &[")
+            .unwrap()
+            .1
+            .split_once("#[cfg(test)]")
+            .unwrap()
+            .0;
+        let mut checked = 0;
+        for line in table.lines() {
+            let trimmed = line.trim();
+            let key = if let Some(rest) = trimmed.strip_prefix("key: \"") {
+                rest.split_once('"').map(|(k, _)| k)
+            } else if let Some(rest) = trimmed.strip_prefix("untested(\"") {
+                rest.split_once('"').map(|(k, _)| k)
+            } else if let Some(rest) = trimmed.strip_prefix("ours(\"") {
+                rest.split_once('"').map(|(k, _)| k)
+            } else if trimmed == "ours(" {
+                None
+            } else {
+                None
+            };
+            if let Some(key) = key {
+                if key == "resolution" {
+                    continue; // at_launch
+                }
+                assert!(seen.contains(key), "native setting missing from launcher file_settings(): {key}");
+                checked += 1;
+            }
+        }
+        // Also catch multi-line `ours(\n    "key",` calls.
+        let mut lines = table.lines().peekable();
+        while let Some(line) = lines.next() {
+            if line.trim() == "ours("
+                && let Some(next) = lines.next()
+                && let Some(rest) = next.trim().strip_prefix('"')
+                && let Some((key, _)) = rest.split_once('"')
+            {
+                assert!(seen.contains(key), "native ours() setting missing from launcher file_settings(): {key}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 180, "expected >= 180 native keys checked, got {checked}");
+        assert!(seen.contains("f10_style"));
+        assert!(valid_choice("f10_style", "tequila") && valid_choice("f10_style", "game"));
+        assert!(!valid_choice("f10_style", "invalid"));
+    }
+
+    #[test]
+    fn newly_added_native_settings_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let edits: Values = [
+            ("f10_style", "game"),
+            ("supersampling", "1.5"),
+            ("aspect_ratio", "21:9"),
+            ("dlss_preset", "m"),
+            ("fsr4_int8", "on"),
+            ("nr_passes", "3"),
+            ("nr_color_tone", "75%"),
+            ("distant_rt_shadows", "off"),
+            ("shadow_lift", "20%"),
+            ("light_estimate", "0.5"),
+            ("neutral_probe", "on"),
+            ("reflection_estimate", "on"),
+            ("fog_cap", "no cap"),
+            ("mirror_light", "2"),
+            ("hdr_brightness_multiplier", "1.25x"),
+            ("hdr_peak_nits", "1000"),
+            ("color_temperature", "-25%"),
+            ("darkening_strength", "50%"),
+            ("screen_overlay", "off"),
+            ("lens_flare", "off"),
+            ("weather", "rain"),
+            ("mip_bias", "auto-soft"),
+            ("hud_placement", "screen edges"),
+            ("hud_scale", "125%"),
+            ("panel_side", "right"),
+            ("pad_first_person", "stick_clicks"),
+            ("camera_notice", "off"),
+            ("leave_out", "left out"),
+            ("nvapi_cvv", "on"),
+            ("pace", "auto"),
+            ("skip_intro", "all"),
+            ("skip_start", "on"),
+            ("dark_title", "on"),
+            ("keep_awake", "off"),
+            ("pause_idle", "5 min"),
+            ("record_side", "off"),
+            ("screenshot_folder", "pictures"),
+            ("dsp_gain", "150%"),
+            ("stretch", "on"),
+            ("pause_bars", "off"),
+            ("cutscene_bars", "off"),
+            ("preload_workers", "8"),
+            ("adapter", "2"),
+            ("rr_preset", "e"),
+            ("exposure", "+0.5"),
+            ("hw_rt_host", "card"),
+            ("hw_rt_positions", "on"),
+            ("hw_rt_compact", "title"),
+            ("water_light", "off"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into();
+        let saved = save(temp.path(), &edits).unwrap();
+        assert_eq!(saved, edits);
+        assert_eq!(load(temp.path()).unwrap(), edits);
+        // Presets leave f10_style and other non-quality settings intact.
+        apply_console_preset(temp.path(), "series-x").unwrap();
+        assert_eq!(load(temp.path()).unwrap().get("f10_style").map(String::as_str), Some("game"));
     }
 }
