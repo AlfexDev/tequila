@@ -1,5 +1,38 @@
 # Changelog — Tequila
 
+## v0.8.3-rc1-exp (2026-12-29) — Experimental Build (v0.8.3-rc1 + 7 Experimental GPU/VRAM/CPU PRs)
+
+Includes everything in **v0.8.3-rc1**, plus 7 experimental Native PRs (rebased and hardened for testing):
+- **#304 — FSR Frame Generation pacing & overlap:** fixed cutscene/pause flush ordering and lock-across-Present hazard.
+- **#272 — Fresh DXGI VRAM samples:** keeps last known evicted-memory reading via `strayed::known()` and preserves compaction pacing.
+- **#292 — Adaptive 8 GB buffer margin:** rebuilt on `LocalRoom` (384–768 MiB adaptive headroom, 512 MiB floor on 6 GB cards).
+- **#290 — Async track slots (opt-in, `LARP_PC_TRACK_SLOTS=1`):** safe fallback without panics if relocation fails.
+- **#275 — Compaction preflight:** unified severe-holes and calm-window checks across selection and recheck.
+- **#276 — RT scratch trim (opt-in):** trims idle RT scratch buffers when enabled.
+- **#277 — 16 MiB file heaps (opt-in):** fixed compaction rebound guard for 16 MiB mode.
+## v0.8.3-rc1 (2026-12-29) — F10 Overhaul & Game Style, Full Launcher Parity, Mod Manager Updates & Fixes
+
+- **Shader compatibility:** `render.pack` from v0.8.0 / v0.8.1 / v0.8.2 stays compatible. No reinstall or shader cache rebuild required.
+
+### F10 Menu Overhaul, Game Style & Multilang
+- **11-category 3-column F10 menu:** reorganized Native F10 into 11 clear categories (Display, Upscaling, Ray Tracing, HDR & FX, Camera & World, Quality, Textures & LOD, Audio, Interface, Controls, Mods) with a left category rail, center list, and right inspector/advisor panel. Classic F10 gets matching 9-category navigation.
+- **Opt-in GTA 6 Game-style F10 menu:** new `f10_style = game` switch (Tequila Liquid Glass remains default, live toggle in F10 → Interface and Launcher → Settings → Interface) offering a matte dark monochrome menu matching the game's own settings UI while keeping your Launcher theme on F9.
+- **F9 & F10 Multilang + external JSON overrides:** full English, Spanish (`es.json`), and Simplified/Traditional Chinese (`zh-CN.json`, `zh-TW.json`) translations across F9 and F10 with CJK wrapping fixes, English fallback for all other 9 locales, and live `<exe>/locales/<lang>.json` override support for community edits and PRs.
+
+### Launcher Parity, Mods & QoL
+- **Full F10 ↔ Launcher settings parity & 11-tab layout:** registered 49 missing Native settings (`f10_style`, `supersampling`, `dlss_preset`, `rr_preset`, `nr_passes`, `nr_color_tone`, `hw_rt_*`, `distant_rt_shadows`, `hdr_brightness_multiplier`, `hdr_peak_nits`, `color_temperature`, `hud_placement`, `hud_scale`, `dsp_gain`, etc.) across a reorganized single-row 11-tab layout (Display, Upscaling, Ray Tracing, HDR & FX, World, Interface, Sound, Controls, Game & Paths, Advanced, Debug) with a full-width global search bar.
+- **In-launcher Patch Notes viewer (#257):** view release notes directly from the top bar.
+- **Mod Manager & BBC startup updates (Ememas07/tequila #8, #11, #12):** 16 GiB archive/checksum/binary payload support, Liquid Glass styling, undo/preview hardening, F10 read-only Mods tab, and BBC startup/phone texture wait & DGTX warning fixes (by albiiced).
+- **Vietnamese translation update (#299):** complete Native and Launcher Vietnamese coverage.
+- **Versioned bug-report zips & hardware checks:** bug reports now save as `tequila-v<version>-report-<timestamp>.zip`; expanded NVIDIA BAR1 (> 256 MiB) is recognized as ReBAR On (fixes 16 GB-modded GPUs).
+
+### Ray Tracing, GPU, Input & Audio Fixes
+- **Max RT boiling-reflections fix:** made raw-roughness and alike-pixel cutoffs opt-in in `render/raw.rs`, eliminating shimmering/boiling reflections on glossy surfaces under Max Ray Tracing (confirmed with Hank).
+- **Path Tracing cloud shadow attenuation (Ememas07/tequila #10):** softens harsh sun shadows under overcast cloud cover (by jorjanion).
+- **GPU & VRAM safety (#271, #273, #274):** safe GPU-fenced FSR/XeSS context retirement on resize/reset, improved DXGI VRAM diagnostic samples, and cleaner constant-copy block handling.
+- **Fast Startup `CONTROLLER DISCONNECTED` fix:** auto-claims the virtual pad once on account confirmation without simulating a button press.
+- **DualSense driving haptics tuning:** defaults PS5-feel output gain to −6 dB (matching the game's +14 dB PC DualSense target) and adds a smooth soft-knee limiter (plus opt-in `gin_feel` support) on Bluetooth `0x32` to stop engine audio clipping.
+- **Controller & audio polish (#280, #293, #295):** tapping PlayStation Create opens the map cleanly, aligned PlayStation/KBM prompt glyphs in Classic & Native, and prevented unrelated Windows audio-device events from restarting game sound.
 ## v0.8.2 (2026-12-29) — Mod Manager V2, XeSS/XeMFG, Debug Tab, Faster Startup, Controller Prompts & Stability
 
 - **Shader compatibility:** `render.pack` from v0.8.0 / v0.8.1 stays compatible. Updated shader programs and `often.bin` pipelines compile automatically on first start.
