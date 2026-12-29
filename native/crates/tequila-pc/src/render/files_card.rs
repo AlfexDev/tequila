@@ -110,7 +110,9 @@ struct Options {
     trim: bool,
     /// Rollback `LARP_PC_DEFRAG_PACE_OPT`: moves share a frame's budget, and compaction does not chase heaps that come straight back.
     pace: bool,
+    /// `LARP_PC_FILES_CARD_HEAP_MIB=16`: heaps of 16 MiB for the files' textures in place of 32, an experiment.
     normal_heap: u64,
+    /// `LARP_PC_FILES_CARD_HEAP_TRACE=1`: the log has the first places dealt out of those heaps and given back.
     heap_trace: bool,
 }
 

@@ -2942,7 +2942,7 @@ impl Space {
             mib(&c.spilled),
             c.spill_fallbacks.load(Relaxed),
             c.stayed.load(Relaxed),
-            self.local_room.margin(limit::of(self.local_room.room.load(Relaxed))) >> 20,
+            self.local_room.margin(self.local_room.room.load(Relaxed)).min(capacity()) >> 20,
             self.bytes_on_card() >> 20
         )
             + &self.arena.get().map_or(String::new(), |b| {

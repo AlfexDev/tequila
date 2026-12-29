@@ -65,7 +65,8 @@ thread_local! {
     static ASYNC: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `LARP_PC_TRACK_SLOTS=1`: asked for. Else the title's twelve are all there is.
+/// `LARP_PC_TRACK_SLOTS=1`: lent contexts for asynchronous compute get track slots of their own, up to six of them. Off by default: the title's twelve are
+/// all there is.
 pub(super) fn wanted() -> bool {
     larp_core::switch::on("LARP_PC_TRACK_SLOTS")
 }

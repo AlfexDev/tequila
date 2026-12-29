@@ -29,6 +29,8 @@ fn wanted_scratch_mode(value: Option<&str>) -> ScratchMode {
     }
 }
 
+/// `LARP_PC_RT_SCRATCH_TRIM=trim`: spare room for builds of ray tracing structures goes back when memory stays short; `trace` only says what would. Off by
+/// default.
 fn scratch_mode() -> ScratchMode {
     static MODE: std::sync::OnceLock<ScratchMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| wanted_scratch_mode(std::env::var("LARP_PC_RT_SCRATCH_TRIM").ok().as_deref()))
