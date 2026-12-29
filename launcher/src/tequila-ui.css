@@ -2532,7 +2532,7 @@ button.fact-item:hover {
 .settings-search {
   z-index: 5;
   flex: none;
-  width: min(560px, 100%);
+  width: 100%;
 }
 
 .settings-search .input {
