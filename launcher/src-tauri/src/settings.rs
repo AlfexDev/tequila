@@ -791,12 +791,13 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
 
 /// PS5 Pro RT: these in the place of the PS5 Pro preset's. Rays cast the shadows of the sun and
 /// of the local lights, so the shadow maps are only for what the rays leave out, and small ones do.
-/// As on the console, and as Fidelity has it.
+/// As on the console, and as Fidelity has it. The light from walls and floors is kept steady with it.
 const PS5_PRO_RT: &[(&str, &str)] = &[
     ("rt_directional_shadows", "high"),
     ("rt_local_shadows", "high"),
     ("directional_shadow_quality", "low"),
     ("local_shadow_quality", "low"),
+    ("steady_indirect_light", "on"),
 ];
 
 #[derive(Serialize)]
@@ -1183,6 +1184,7 @@ const PICTURE_QUALITY: &[&str] = &[
     "full_reflections",
     "scaling_mode",
     "taa",
+    "steady_indirect_light",
 ];
 
 /// Graphics options of the native version alone: they are in the player's file once chosen in
@@ -1294,6 +1296,8 @@ fn console_values(console: &str) -> Values {
     values.insert("path_tracing".into(), "off".into());
     values.insert("standalone_rtao".into(), "off".into());
     values.insert("sharper_textures".into(), "off".into());
+    // PS5 Pro RT turns it on.
+    values.insert("steady_indirect_light".into(), DEFAULT.into());
     if console == "series-x" {
         values.insert("upscaler_mode".into(), "quality".into());
         values.extend(SERIES_X_TEXTURES.iter().map(|&(key, value)| (key.into(), value.into())));
@@ -1672,6 +1676,10 @@ mod tests {
             let mut applied = apply_ps5_pro_preset_for(temp.path(), gpu).unwrap();
             assert_eq!(applied.remove("hdr").as_deref(), Some("on"));
             assert_eq!(applied, pro);
+            // Nor does a console's keep the steady light.
+            apply_ps5_pro_rt_preset(temp.path()).unwrap();
+            assert_eq!(steady_light(temp.path()).unwrap(), Some(true));
+            assert!(!apply_console_preset(temp.path(), "series-x").unwrap().contains_key("steady_indirect_light"));
         }
         assert_ne!(ps5_pro_rt_preset_values().unwrap(), ps5_pro_preset_values().unwrap());
     }

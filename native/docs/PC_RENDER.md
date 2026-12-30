@@ -184,6 +184,13 @@ six frames after the last one went (frames that count, see below). It is card me
   card is through with every list that was begun before the last three frames that counted (`Submission::through`, which pipelines go by as well). Until
   then a frame of the engine's changes nothing. After ten seconds they go on all the same, and the log warns: there is a list that does not
   end. The log's line with the frames says how many did not count.
+* **Ray structures and the data beside them** can give back addresses after four counted frames on cards with more than 6,400 MiB and at most
+  12 GiB of dedicated memory. This applies when the last frame's local budget, including the player's cap, had less than 1,536 MiB free.
+  With more room or no sample, the usual six frames apply. At frame three `field.rs` records a time and the mapper fence for each batch of
+  returns. Reuse waits for that fence and for `Submission::through` to confirm that every list begun by that time has finished or been discarded.
+  A frame timeout cannot override either check. A 2 MiB block that empties early gets one turn to serve another build before the usual trim.
+  The heap stays alive until the mapper finishes unmapping it. Live addresses and the buffer tile reserve stay in place.
+  `LARP_PC_VRAM_PASS2=0` restores the original six-frame policy. Either `LARP_PC_FIELD_PRESSURE_TRIM=0` or `LARP_PC_VRAM_TRIM_OPT=0` also disables this path.
 * **When there is not enough**, Windows puts some of it away into ordinary memory, and what it put away stays there for a while after there is
   room again. It begins with what counts least, and by itself Direct3D counts only textures that are drawn to for more than the rest: structures
   for rays in a heap of ours went first, and the light then read them from there, at 3 frames a second. So those come above everything, the
@@ -221,6 +228,20 @@ six frames after the last one went (frames that count, see below). It is card me
 * Memory both read and write at any time is shown to the card where it lies (a placed cross-adapter buffer over it). That takes whole granules of
   64 KiB that Windows gave in one piece. The title commits its heap for both processors page by page, so for this mode it is laid out larger and
   committed in granules, and those the card sees are not given back (`system/memory.rs`).
+* **An unlock that says nothing new sends nothing.** The title fills many of its buffers in every frame with the bytes they had. From the third unlock
+  of a whole buffer on (16 KiB to 4 MiB, of the processor's alone), each block of 256 bytes is summed up in 128 bits, and only blocks with another sum
+  than last time go to the card. Before, the bytes were compared with a copy of those sent last. Nobody touches that copy between two unlocks, so
+  all of it came from memory each time, as much as the buffer itself. `LARP_PC_BUFFERS_V3=0` goes back to it, and so does a processor without AES
+  instructions. `unlock_cost_with_sums_and_with_copies` in `buffers.rs` times both ways: 13.8 MiB that say nothing new, about a frame's in the city, take
+  0.9 ms of threads and not 1.5, and 0.3 and not 1.0 where the title had just written them (i9-12900K, RTX 4080; in the game it is not measured yet).
+  A block is sent whole now, where one of its four lines was before. Two contents of a block with one sum would leave the old one on the card: no
+  comparison of sums can rule that out, but with 128 bits it is not to be expected in any game (`files.rs` sees textures change by 64).
+* **What the card may write goes whole at each unlock**, changed or not. A page that ever had a view for writing over it counts as such for good
+  (`Space::unordered_view`). `buffers.rs` hears of the making of such a view, and of root views at each use, but not of the draws and dispatches that
+  are given one in a table. If it kept an unlock back that says nothing new, bytes the card wrote since would stay. So `uav_guarded` in the
+  log is what this costs, and `uav_skipped` is 0 as long as every such buffer has a view. `LARP_PC_BUFFER_PROFILE=1` says for the buffers that cost
+  most, by size, bind and flags, how much of it was the same as at the unlock before. That much could stay away at most, if the recorder called
+  `Buffers::invalidate` for each view for writing of each draw and dispatch (those of kept runs too).
 
 **Never ask Windows about memory (`VirtualQuery`) on a path that runs in every frame.** It walks to the end of the region of the same kind: 136 us for
 64 MiB, 2.1 ms for the title's gigabyte. One such question for each word a queue waits for, under a lock, brought the game from 50 to 10 frames a
@@ -540,6 +561,10 @@ budget used by `LocalRoom` remain under their existing controls.
 Set `LARP_MEMORY_GOVERNOR=0` or `off` before launch to disable both kernel queries and the additional pressure rules. Wine, unified memory,
 multi-node devices and unavailable or inconsistent counters retain the existing DXGI policy. A failed kernel call backs off for 30 seconds.
 
+The usage tiers of `pressure.rs` (`LARP_VRAM_GUARD=0`: none) are another matter, and count towards "trimmed under pressure" in the log as well. By the share of
+the budget in use they cut the unused mips to 48 MiB (tier 2, from 85 % on) and 16 MiB (tier 3, from 92 % on). Cards of 10 GiB and more keep to the limits
+above in tier 2: 85 % of 14 GiB leave 2 GiB free, and cut there the cache was emptied and filled in turns while neither DXGI nor the governor saw pressure.
+
 ## Views
 
 `views.rs`. The engine names a view by its number in one heap of its own; slot `n` of the card's heap is view `n`, written when the engine writes
@@ -626,6 +651,10 @@ sides such a change costs the card 2.6 us, with the use named 0.5 us, whatever e
 3,000 changes a frame that was 1 to 1.6 ms.
 
 ## The recorder
+
+The `recording:` line gives the mean gap in milliseconds between the last two recording jobs to finish. `engine/order.rs` keeps both finish times in
+the same atomic update, using the existing microsecond clock. Ties count as zero. Frames with fewer than two finishes contribute no sample. The gap
+estimates how much sooner recording could end if only the last job finished earlier and all the others finished at the same time as before.
 
 `recorder.rs`: one for each context of the engine. It opens a list at the first command, compares the context with what the list has, and sets
 what differs. A draw waits for a pipeline that is not made yet, up to a minute (`LARP_PC_RENDER_WAIT=0` leaves it out instead): the engine draws
@@ -723,6 +752,17 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   more of the driver's work, for pipelines from disk. The game counts those; six in one run, and the next step before play goes through all names once more.
   What Windows has is loaded in a millisecond or two, what it lacks is made from its first half. That is done once for each of Windows' files, and the log
   says when it did not help. Why Windows lacks them is not known.
+* **With AMD's cards it is with the driver.** There a blob is less than a KiB (2 MiB for 3,072 of them in the log of an RX 7600, 12-28; NVIDIA's have
+  32 KiB each), and what it stands for is in files of the driver's own, `AMD\DxcCache\<number>.*.parc` in the user's `AppData\Local`. The number is made
+  of the name of the program's file alone, wherever it lies: `34b286d2` is `tequila.exe` (FNV-1a over its UTF-16). Whoever empties that folder, as AMD's
+  settings offer, leaves Windows' file and our names as they were: everything counted as finished, and a whole session was compiled in play before
+  its slow draws had the next start look. So on these cards a start looks at when the driver's files were made (`finished.rs`, `judge`). As EngineHook
+  found, the driver makes them when a program opens the card and goes on in the same ones. If all of them are younger than the last name that was written
+  down, or none is left where an earlier start saw some (`driver-<number>.bin` beside the names says that), they were emptied, and the step before
+  play goes through all names in its usual order. One file that is as old as the names is enough to change nothing, and so is a folder that cannot be read,
+  a clock that was set back, or another card, driver or file of Windows'. A driver that begins anew at every start has it done twice in a row and no more.
+  The files are only looked at in the folder's listing, none is opened, and the blobs stay. `LARP_PC_DRIVER_EPOCH=0`: nobody looks. (Tested with made-up
+  folders alone: nobody has emptied the cache of a real card for it yet.)
 * **And Windows' file is not always at hand.** It is a database that every lookup of the driver's goes through. While the game runs the driver compiles some
   programs again by what it saw of them, and puts them in there; once a minute or so Windows works 4 MB of its journal into the file, which takes 60 to 90 ms on
   this PC's disk, and whoever looks for a program meanwhile waits that long (`D3DSCache.dll` holds a lock; seen in the stacks of the long frames of 12-23). In
@@ -749,10 +789,14 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   What was kept of them before stays on disk for `LARP_PC_EH_EXTRA=0`, and the first start with this compiles the 1,250. It saves
   a first start 99 s of threads and 570 MiB of disk, and nothing in play (`list_bias_tests.rs` measures all of it).
 * **`ahead.rs`: what was drawn with** is written down in `drawn.bin` when a draw first wants it, and every two minutes which of them were drawn with
-  since. The next start makes them, three quarters of what may stay (below), behind what draws wait for: what was drawn with last first, because that is
-  where the player goes on.
+  since. The next start makes the most recently used ones first, behind what draws wait for. Normally this uses up to three quarters of what may stay.
+  When sharing lets the complete local draw history fit, it may use the remaining quarter too. The checks for free RAM and commit still apply.
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
   file anew in the order they say.)
+* **One request per pipeline state.** When the command list sets the depth bias, the first description of a shadow also covers the other biases of that
+  shape. On a reference drive 4,550 descriptions needed 3,808 states, within the 4,096 limit. Fixed biases remain distinct. Both preparation and preload
+  select the first request before allocating scan slots or truncating the list. Compute forms and the quad mask keep their own states. The lists, names
+  and preparation markers on disk stay the same.
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
   that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 12,288 on a PC with 12 GB or more and 16,384 on one with
   more than 32 (`LARP_PC_RENDER_PIPELINES=<n>`; with less than 1 GiB free it is 4,096 again on a PC with 20 GB or less, beside the compute programs, which stay (`LARP_PC_KEEP_COMPUTE=0`: those go too), on others only with
@@ -796,6 +840,17 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   All of them would be 15 to 48 GB: 4,040 states that were drawn with took 1,728 MB, and 12,000 of which most were only made 2,562 (RTX 4080, driver
   32.0.16.2114). The 6,727 of those that no list names were there after 2.8 s on eight threads.
   `what_a_fuller_start_would_have_had` and `what_a_fuller_start_costs` (`ahead.rs`) measure both.
+  * **What play asks for itself is there, too.** As soon as something is drawn whole, play asks for the form with the quad mask that it fades with
+    (`Programs::described`), on a PC with 20 GB or more, and one thread makes those behind the game. None of them was among what is filled: they stood
+    behind all that shares a program with what was drawn with. In 84 saved benchmark runs of 0.8.1 to 0.8.3-rc2 (64 GB, everything on disk, some 4,500 drawn
+    with before) play made 154 pipelines in a drive through the city and 113 where nothing moved (the middle ones), in 1.6 and 1.3 s of that thread, nearly half
+    of them in the first two seconds of the world. What was drawn with there names 655 whole forms that may fade, and for 223 the start lacked the other one
+    (`what_play_asks_for_that_a_start_has`). So up to 512 forms that fade of what lists name come first, those of what was drawn with last in front, and
+    besides: nothing likely goes for them, and they take places that are kept for play. None of the 223 is missing then; what play would not have asked for
+    is some 30 MB. With only the first 3,000 of the 4,550 known, 12 forms that fade of the others are missing instead of 67, and 85 whole ones instead
+    of 92. Draws hardly waited before (28 ms in the worst of those runs, not at all in 76), so this is no gain of frames to be seen, only work that is done
+    before play and not in it. Not measured in the game yet.
+    `LARP_PC_PSO_USED_FIRST=0`: they are left to play. (After EngineHook's `used_first.rs`, which makes the forms a draw will ask for with what was drawn with.)
 * **The compute programs come first** (2,682, about 40 % of the work): the engine wants them one after the other while it enters the world, up to five
   seconds each. "Play now" therefore waits until these are done. If nothing could be prepared, the game compiles them side by side as soon as it starts.
 * **`prepare.rs`: the step before play.** What is kept is of use to one driver only, so a first start and every new driver leave nothing. The start then has
@@ -1363,9 +1418,17 @@ told that the game goes on, for two minutes at the most, and after five seconds 
 A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, for how long there
 was any where several came one after the other (`together`), what is left unexplained when the usual time and the kind that lasted longest are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
-lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
+lock, also for what is made behind the game and no draw waits for (below); `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
 (one that takes 5 ms or more has a line of its own, with what it is); `waiting for the window`: the thread that shows generated pictures has it, and is
 in a present that does not come back.
+
+**Programs from disk that stood still** are not by themselves why a frame was long. 17 long frames of 84 saved benchmark runs had some, 711 ms in all, and in none
+of them did a draw wait for a program: it was the thread behind the game, which is at it for most of the time when the world has just appeared, and so in the
+long frames there as well. If a draw waited 20 ms for one, a line of its own says so. For the others the log names what it can have been
+(`ahead.rs`, `Stands`): `pipelines from disk stood still at Windows' file for <n> ms`, and behind that what play has asked for since the last such line and the
+start had not. Each with its programs, whether with the quad mask, the best list it is in (this PC's own with its place by how lately, `often.bin` with
+its place by how often, or none) and how long ago it was asked for. They are made one after the other and nobody says which one stood, so with several it was one
+of them. 32 lines a run at the most, and only where the start fills what may stay (20 GB or more). What stands there again and again belongs to the lists of the start.
 
 **A present that takes long.** Now and then a present, or memory asked for, takes 13 to 41 ms in the driver's kernel part, whoever calls. The thread that
 shows generated pictures has the window's lock while it draws one, but not during its present: then it has only the window's turn (`State::turn`), and the
@@ -1507,6 +1570,51 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   Ten seconds after the last touch the scene goes back to its place, its time of day and the title's camera (`scene: back to`), and goes on from there;
   a wait begins again.
 
+### A switch against itself in one run
+
+What a change is worth is less than what one start of the game differs from the next: four flights of 60 s through the city with one build and the same
+settings took from 22.9 to 23.5 ms a frame. `LARP_PC_AB_SWITCH=<NAME>` turns a switch off and on within one run instead, every 12 frames, from when the
+world is drawn (`ab.rs`, after EngineHook). Every 384 frames the log has what came of it so far; the last line counts:
+
+`LARP_DLSS_CLEAN_PAIR in turns: +0.084 ms a frame saved by it, give or take 0.061; 19.912 with it off, 19.828 on; 40 times 8 blocks of 12 frames, 3 long
+frames left out with it off and 2 on; the last: +0.11 -0.02 +0.19 +0.07` (the numbers are made up)
+
+* **More than nought means on is faster.** The truth lies within "give or take" 95 times of 100. Where that is more than what was saved, nothing was found,
+  and that is all it says. The last four numbers are those since the line before, for whoever wants only a part of the run.
+* **`,same` first.** `LARP_PC_AB_SWITCH=<NAME>,same` does all that and turns nothing. What it finds then is what the method makes up.
+* `<NAME>+<NAME>` turns several together. `,block=<frames>` and `,skip=<frames>`: how long a block is, and how many frames at its beginning do not count
+  because their lists were recorded before the turn (12 and 4). What the variable of the switch itself says counts until the turns begin.
+* It sees how far apart the engine's frames end, nothing else. A limit of the frame rate hides every gain; the card's time is only in it where the card is
+  what frames wait for, so try shaders and passes standing still at a high resolution. (`LARP_PC_RENDER_TIMES=1` has the card's own time.) A frame
+  that takes three times what is usual is left out, and counted for its side.
+
+How little it can tell was tried on the frame times of 80 recorded flights (RTX 4080, 1080p and 1440p), without the game. Nothing was turned in them, so
+all that is found is made up: `rms` is how much, "give or take" the usual interval.
+
+| Plan | city, 60 s at 22.5 ms | its interval holds nought | standing, 30 s at 18.2 ms | its interval holds nought |
+|---|---|---|---|---|
+| `LARP_PC_RENDER_SIDES`, 200 frames | rms 0.53 ms | | rms 0.37 ms | |
+| EngineHook's, 40 frames, 10 of them left out | rms 0.26, give or take 0.56 | 96 % | rms 0.09, give or take 0.28 | 99 % |
+| EngineHook's order, 12 and 4 | rms 0.17, give or take 0.28 | 91 % | rms 0.10, give or take 0.15 | 84 % |
+| this one, 12 and 4 | rms 0.15, give or take 0.29 | 95 % | rms 0.07, give or take 0.16 | 97 % |
+
+So a tenth of a millisecond takes some 80 s of standing still or 8 to 9 minutes of flight, in one run or in several (four times as long halves the interval).
+The order matters: ABBA BAAB again and again comes back every eight blocks, and so does something in the game; it found gains that were none more often than
+its interval says. This order goes on with all there was the other way round (ABBA BAAB, BAAB ABBA, and so on), which never comes back.
+
+These can take turns; for all others the log says after 2,000 frames that nobody asked, and nothing is turned:
+
+| Switch | What takes turns | Why it may |
+|---|---|---|
+| `LARP_PC_HOOKS_OPT2` | how the recorder finds the program of a draw again; whether the engine's waits split a list or end it | what is kept of programs is held against the engine's object before it is used; each wait is decided by itself either way |
+| `LARP_PC_SCREEN_OPT2` | the memory of a frame's lists is kept or taken anew | the lists are empty between frames |
+| `LARP_DLSS_CLEAN_PAIR` | the picture and its motion are cleaned by one dispatch or by two | the same texels, and both lie at home before and after (only where a DLSS picture is made) |
+
+**To add one**, ask with `super::ab::ab_on!("LARP_PC_...")` where `says` stood behind a `OnceLock`; it costs no more. It may take turns if each use is
+decided by itself, both ways leave everything as either expects it, and the picture is the same. What is read once when something is made is none of
+these, nor what has to agree in several places of a frame (`LARP_PC_DLSS_SANITIZE_BATCH`: how a texture lies between frames), nor what makes textures
+anew at each turn (`LARP_PC_RR_GPU_OPT` without masks).
+
 ### Proving our programs
 
 About 160 of the title's programs run in a form we wrote anew (`shaders/replace`). The pack holds the title's own beside them (form 82), and
@@ -1589,8 +1697,10 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
+| `LARP_PC_STATE_SCAN=0` | count descriptions again during preparation and preload, keep the usual quarter free and omit the recording gap |
 | `LARP_PC_RENDER_REST=<n>` | on so many threads what was left after "Play now" is compiled beside the game; `0` or unset: only when it is wanted, or at the next start |
 | `LARP_PC_STALE_CACHE_REPAIR=0` | the game does not look whether Windows lost finished pipelines, and none are gone through again because of it |
+| `LARP_PC_DRIVER_EPOCH=0` | on AMD's cards: a start does not look whether the driver's own shader cache was emptied since everything was compiled (`finished.rs`) |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LARP_PIPELINE_WAIT_MS=<ms>` | in the world, draws that come again with each frame wait so long a frame for pipelines, all together (8); `0`: every draw waits until its pipeline is there |
 | `LARP_PC_NO_DROP_ONCE=0` | draws the engine may make only once are left out as well when that time is over ("Draws that are never left out") |
@@ -1598,6 +1708,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_STARTUP_PRELOAD=0` | only what lists name is made ahead (`drawn.bin`, `often.bin`), as before `preload.rs` |
 | `LARP_PC_PRELOAD_ALL=1` | as many pipelines as there is memory for are made ahead, and stay; what is left when play begins goes on one by one |
 | `LARP_PC_PRELOAD_LIMIT=<n>` | the same for `n` altogether (`auto`: as without it) |
+| `LARP_PC_PSO_USED_FIRST=0` | the forms that fade of what lists name are not made at the start, only when play asks for them |
 | `LARP_PC_PRELOAD_WAIT=0` | the game begins at once. Without it, it begins when what is made ahead is there, at most 75 seconds later, behind the window with "Play now" |
 | `LARP_PC_TARGET_SPARE=0` | no texture the card draws into is made ahead: the recording threads make each when they need it ("Targets made ahead") |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
@@ -1650,8 +1761,10 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
 | `LARP_PC_RENDER_OVERLAP_GENERATED=0`, `LARP_PC_RENDER_OVERLAP_NEURAL=0` | not with DLSS's generated pictures; not with neural rendering |
 | `LARP_PC_RENDER_SIDES=<name>[+<name>][,<frames>]` | the old and the new way of something take turns within one run, and the log says what a frame gains (`sides.rs`): `overlap`, `depth` |
+| `LARP_PC_AB_SWITCH=<NAME>[+<NAME>][,same][,block=<frames>][,skip=<frames>]` | a switch is turned off and on every 12 frames of one run, and the log says what a frame gains (`ab.rs`, "A switch against itself in one run"); not together with the one above |
 | `LARP_PC_RENDER_RUNS_ON=0` | the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
+| `LARP_PC_DLSS_CPU_FAST=0` | what the engine asks its upscaler (where the next picture lies within a pixel) waits again while DLSS or Ray Reconstruction records a picture (about 0.27 ms with an RTX 4080, longer while a feature is made); the answers are the same. While FSR or XeSS is in use it always waits |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
 | `LARP_NATIVE_MESHES=0` | the title's mesh programs as translated, none of those written anew (`shaders/native`) |
@@ -1679,6 +1792,8 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PAIRED_GROUPS=0` | a group of the card does one of the engine's everywhere |
 | `LARP_PC_RT_BUILD_WARM=0` | AMD's cards: the driver compiles its builder of structures in the game's first build, not beside the loading |
 | `LARP_PC_RENDER_TOP_BUILD=1` | a trial: structures of instances are built as the engine asks (fast to build), not to be traced fast |
+| `LARP_PC_BUFFERS_V3=0` | an unlock of a whole buffer is compared with a copy of the bytes sent before, not with sums of its blocks ("Memory") |
+| `LARP_PC_BUFFER_PROFILE=1` | the log's line on buffers says where the time and the bytes of unlocks went, and names the kinds of buffers that cost most |
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |

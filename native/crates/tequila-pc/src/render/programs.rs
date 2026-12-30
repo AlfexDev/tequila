@@ -21,6 +21,12 @@ use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+
+/// Read at startup, never from a recording job.
+pub(crate) fn state_scan() -> bool {
+    super::dlss_inputs::says("LARP_PC_STATE_SCAN")
+}
+
 /// Default shared per-frame wait budget (ms) for in-world graphics pipelines (`LARP_PIPELINE_WAIT_MS`).
 pub(super) const DEFAULT_PIPELINE_WAIT_MS: u64 = 8;
 
@@ -362,10 +368,26 @@ impl Programs {
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     /// `there`: so many were asked for this way already. Returned: how many are now.
     pub(crate) fn ahead(&self, before: &[Wanted], there: usize) -> usize {
-        let room = (self.pipelines.most() * 3 / 4).saturating_sub(there);
+        // The first list is in order of last use. often_split filters the following
+        // lists against it before start takes their prefixes by the returned count.
+        if there == 0 {
+            let scan = super::ahead::StateScan::for_device(&self.pipelines);
+            scan.begin_preload();
+            if scan == super::ahead::StateScan::Listed {
+                let mut first = scan.first_shadow();
+                let states: Vec<_> = before.iter().filter(|of| first(of)).collect();
+                let room = preload_room(self.pipelines.most(), there, before.len(), states.len());
+                return self.ask_ahead(states.into_iter(), there, room);
+            }
+        }
+        let room = preload_room(self.pipelines.most(), there, before.len(), before.len());
+        self.ask_ahead(before.iter(), there, room)
+    }
+
+    fn ask_ahead<'a>(&self, before: impl ExactSizeIterator<Item = &'a Wanted>, there: usize, room: usize) -> usize {
         let mut asked = 0;
         let all = before.len().min(room);
-        for (of, quad) in before.iter().take(room) {
+        for (of, quad) in before.take(room) {
             super::preload::will_come(all - asked);
             // (What the least room holds comes in any case, the rest only as long as the PC has the memory.)
             if there + asked >= KEPT * 3 / 4 && asked.is_multiple_of(32) && !self.memory_for_more() {
@@ -712,8 +734,52 @@ impl Programs {
 /// Minimum free Windows commit required alongside [`super::pipelines::ROOMY`] RAM before preloading more pipelines.
 const ROOMY_COMMIT: u64 = 4 << 30;
 
+/// Keep the usual quarter for new draws and speculative requests. If sharing makes
+/// the complete local draw history fit, let it finish, still subject to headroom.
+fn preload_room(most: usize, there: usize, descriptions: usize, states: usize) -> usize {
+    if there == 0 && states < descriptions && states <= most {
+        return states;
+    }
+    (most - most.div_ceil(4)).saturating_sub(there)
+}
+
+#[test]
+fn only_a_complete_shared_draw_history_can_use_the_reserve() {
+    assert_eq!(preload_room(4096, 0, 4550, 3808), 3808);
+    assert_eq!(preload_room(4096, 3808, 300, 300), 0);
+    assert_eq!(preload_room(4096, 0, 4550, 4550), 3072);
+    assert_eq!(preload_room(4096, 0, 4550, 4097), 3072);
+    assert_eq!(preload_room(4096, 0, 4550, 4096), 4096);
+    assert_eq!(preload_room(4096, 30, 4550, 3808), 3042);
+    assert_eq!(preload_room(0, 0, 1, 1), 0);
+}
+
 fn has_headroom(free: Option<super::prepare::Headroom>) -> bool {
     free.is_some_and(|f| f.ram >= super::pipelines::ROOMY && f.commit >= ROOMY_COMMIT)
+}
+
+#[test]
+fn state_scan_counts_the_same_states_as_the_pipeline_cache() {
+    use super::bindings::tests::{Data, VERTEX};
+    use super::pack::tests::pack;
+    use super::pipelines::tests::compiled;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let Some(code) = compiled("vs_6_0", "float4 main() : SV_Position { return float4(0,0,0,1); }") else { return };
+    let pack = pack("state-scan", &[(99, 1, 0, Data::of(VERTEX).written(), code)]);
+    let pipelines = Pipelines::new(&gpu.device, Arc::new(pack), 0).unwrap();
+    let before: Vec<_> = [0.5, 0.0, 0.25, 0.125].map(|clamp| {
+        let mut g = created::plain();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.rasterizer.DepthBiasClamp = clamp;
+        (Pipeline { compute: None, mesh: None, vertex: Some(99), pixel: None, graphics: Some(g), form: 0 }, false)
+    }).into();
+    let states: std::collections::HashSet<_> = before.iter().map(|(p, q)| Arc::as_ptr(&pipelines.prepare(p, *q))).collect();
+    let programs = Programs::new(pipelines, Box::new(|_| None), Duration::ZERO);
+    let now = programs.ahead(&before, 0);
+    assert_eq!(now, if state_scan() { states.len() } else { before.len() });
+    eprintln!("{} descriptions, {} physical states, {now} charged", before.len(), states.len());
 }
 
 #[test]

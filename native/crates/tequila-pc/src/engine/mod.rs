@@ -51,6 +51,7 @@ mod guards;
 mod hair;
 mod hand_over;
 mod hotspots;
+mod tick_world;
 pub mod hud_width;
 mod image;
 mod indirect_mesh;
@@ -67,6 +68,7 @@ mod masked_stores;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
+mod tick_cscene_b;
 pub(crate) mod object_room;
 pub(crate) mod order;
 mod packed_bvh;
@@ -106,12 +108,17 @@ mod tables;
 pub(crate) mod texture_distance;
 mod temporal_mask;
 mod textures;
+mod tick_96f50;
 pub mod threads;
 mod title_cap_eh;
+mod tick_4da0;
+mod tick_4dcd;
+mod tick_63cd0;
 mod title_code;
 mod tree_change;
 mod title_perf_eh;
 mod tree_fade;
+mod tick_2628;
 mod tree_keys;
 mod tree_quality;
 mod tree_reflections;
@@ -211,6 +218,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe {
         threads::activate(base)?;
+        tick_cscene_b::install(base)?;
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         sound_flags::install(base);
         buffer_deadline::install(crate::title::BUILD, base)?;
@@ -223,16 +231,19 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         ray_scene::install(crate::title::BUILD, base);
         indirect_mesh::install(base);
         far_objects::install(crate::title::BUILD, base);
+        tick_96f50::install(crate::title::BUILD, base);
         steady_reflections::install(crate::title::BUILD, base);
         streamed_geom_eh::install(crate::title::BUILD, base)?;
         phone_exposure::install(crate::title::BUILD, base)?;
         pipeline_eh::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
+        tick_2628::install(crate::title::BUILD, base)?;
         textures::install(base)?;
         buffer_eh::install(base);
         depth_copy::install(crate::title::BUILD, base)?;
         small::install(base, hooks)?;
+        tick_63cd0::install(base);
         // (It compares the places the next one changes.)
         joinwake::install(crate::title::BUILD, base);
         let look_before_wait = job_wake::requested(base);
@@ -259,6 +270,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         steady_areas::install(crate::title::BUILD, base);
+        tick_world::install(base);
         color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
         // Before tree_quality, which takes over from it at the four sites both change.
@@ -303,6 +315,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     poolfull::install(crate::title::BUILD, base);
     vehfree::install(crate::title::BUILD, base, image::BYTES);
     vehlock::install();
+    // (Two loops of the engine's jobs in fewer cycles, on unless `LARP_TICK_4DCD=0`.)
+    tick_4dcd::install(base);
     node_lock::install(crate::title::BUILD, base);
     node_wait::install(crate::title::BUILD, base);
     lock_retry::install(crate::title::BUILD, base);
@@ -326,6 +340,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     page_transitions::install(base);
     model_check::install(base);
     kind_lookup::install(base);
+    tick_4da0::install(base);
     addon_records::install(base);
     uploads::install(base);
     // SAFETY: still idle. Tree quality checks the original selector before gradient wraps it.

@@ -105,6 +105,8 @@ export interface LaunchOptions {
   mfgUnlocker: string
   /** The MFG Unlocker generates with Intel XeSS ("XeMFG standalone"). */
   xemfgStandalone: boolean
+  /** The 3× or 4× of Frame Generation that XeMFG holds at 2×, for the time after it. Empty: none. */
+  fgBeforeXemfg: string
   /** OptiScaler v10 + dlssg-to-xefg + Intel XeSS Multi-Frame Generation (2×–6×) for RTX 20/30. */
   optiscalerXefg: boolean
   /** Multiplier for OptiScaler + dlssg-to-xefg MFG (2..=6). */

@@ -748,6 +748,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("discord-dev", "https://discord.com/developers/applications"),
+    // Shown on the Mods page in Chinese only (src/mods/community.js).
+    ("vre-zh", "https://vreone.cn/"),
 ];
 
 /// The folder `tequila.exe` runs from (its runtimes, the MFG ini), or the

@@ -18,6 +18,7 @@ mod notice;
 mod overlay;
 mod page;
 mod paint;
+mod quick_card;
 pub(crate) mod tequila;
 pub(crate) mod trophy;
 pub(crate) mod waiting;
@@ -73,6 +74,8 @@ enum Event {
     Changed,
     /// A key went down or up.
     Key { vk: u8, down: bool },
+    /// One of the quick card's went down.
+    Card(u8),
     /// A pad asks for the menu, or to have it closed.
     Menu,
     /// The window is no longer in front: no key is held any more as far as it hears.
@@ -246,6 +249,16 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             || (wparam == F4 && crate::mods::kerosene_menu()))
     {
         return false;
+    }
+    // (Behind the mods: their keys are theirs. The imported menu has no place for the card.)
+    if ours && !open() && !tequila::others()
+        && matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+        && let Some(pressed) = quick_card::wants(wparam, matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN), !again)
+    {
+        if let Some(vk) = pressed {
+            tell(Event::Card(vk));
+        }
+        return true;
     }
     // (F1 to F4 are only the imported menu's.)
     let theirs = ours && tequila::others();
@@ -461,6 +474,7 @@ struct Panels {
     /// The frame rate is, while there are no figures.
     rate: Option<overlay::line::Line>,
     tequila: tequila::Tequila,
+    card: quick_card::Card,
     /// The question before the game ends, as it was painted last.
     leaving: leave::Shown,
     /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page or the frame rate.
@@ -532,6 +546,10 @@ impl Panels {
                 self.tequila.clicked(*click);
             }
             self.tequila.turn(picture, now);
+            if let Some(Event::Card(vk)) = event {
+                self.card.key(vk);
+            }
+            self.card.turn(now);
         }
         let limits = others && rows::limits();
         let rate = others && figures == 0 && rows::fps_line();

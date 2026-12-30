@@ -35,7 +35,9 @@ use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 
-use super::ahead::{OFTEN, Wanted, in_order, often};
+use super::ahead::{OFTEN, Wanted, often};
+#[cfg(test)]
+use super::ahead::in_order;
 use super::broken::{self, InHand};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
@@ -667,7 +669,7 @@ pub(super) fn has_rest(came: Came) -> bool {
 }
 
 /// Goes on with what the step before play left, until nothing is missing or the game ends: behind the game's own threads, and only while nobody wants a
-/// pipeline of the renderer's. `drawn`: what goes first ([`in_order`]). Nothing of it stays in memory: a draw has it from disk in no time.
+/// pipeline of the renderer's. `drawn`: what goes first ([`super::ahead::in_order`]). Nothing of it stays in memory: a draw has it from disk in no time.
 pub(super) fn beside_play(device: &ID3D12Device, places: &Places, pack: &Pack, pipelines: &Pipelines, mut drawn: Vec<Wanted>) {
     let (Some(threads), Some(folder)) = (rest_threads(), folder(places)) else { return };
     // (What this start still compiles is what it needs first.)
@@ -1197,12 +1199,13 @@ fn all(
     // (Behind this PC's own. What fades elsewhere has its form for that compiled here, too.)
     let others = often(OFTEN, &listed, &drawn);
     let fast = when == When::Before && fast();
+    let scan = super::ahead::StateScan::for_device(pipelines);
     let wanted = if fast {
         let mut drawn = drawn;
         drawn.extend(others);
-        super::ahead::in_order_fast(listed, drawn)
+        super::ahead::in_order_fast(listed, drawn, scan)
     } else {
-        in_order(listed, [drawn, others].concat())
+        super::ahead::in_order_for(listed, [drawn, others].concat(), scan)
     };
     let many = wanted.len();
     let failed = Mutex::new(Vec::<String>::new());
@@ -1234,7 +1237,7 @@ fn all(
                     if let Some(&at) = suspects.get(&job.name) {
                         lock(&suspected).insert(i, at);
                     }
-                    // in_order deduplicates all but the explicit drawn list.
+                    // The description scan keeps duplicates in the explicit drawn list.
                     // If an extra compute form was already drawn, retain the
                     // ordinary late check for that second request only.
                     let unique = wanted[i].0 != 0 || drawn_names.insert(job.name);
@@ -1414,7 +1417,7 @@ pub(super) fn alone(pack: &Pack) -> Vec<Pipeline> {
     pack.programs().filter(|(_, stage)| *stage == Stage::Compute).map(|(hash, _)| Pipeline::compute(hash, 0)).collect()
 }
 
-/// The order to compile `missing` in (places in `wanted`: [`in_order`]), each with what it costs.
+/// The order to compile `missing` in (places in `wanted`: [`super::ahead::in_order`]), each with what it costs.
 ///
 /// When the driver has just had the programs of a pipeline it is through with it in no time; but two threads with the same programs at the same time do
 /// all of it twice. So of what is wanted alike, one with each pair of programs goes first, and of these the largest: the game would stand still for

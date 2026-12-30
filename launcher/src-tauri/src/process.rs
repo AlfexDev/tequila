@@ -4074,6 +4074,10 @@ mod tests {
             assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
         }
         for key in &literals {
+            // (A switch of the Debug tab too: only OptiScaler's frame generation needs it off, and says so itself.)
+            if key == "LARP_NATIVE_STREAMLINE" {
+                continue;
+            }
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
         for def in SETTINGS {

@@ -564,9 +564,38 @@ uint hold_beside(Texture2D<float4> mvTex, Texture2D<float4> zTex, Texture2D<floa
     uint rings = (inner | (HOLD_REACH * metre < 6.0f)) ? 8u : 24u;
     float2 halfPixel = 0.5f + screenParams.xy * (4.0f * 1.1920929e-07f);
     uint beside = 0u;
+#if !SHORT_HISTORY
+    // At rest: first which places are worth a closer look at all, eight reads at a time side by side. Mostly none is.
+    uint todo = (1u << rings) - 1u;
+    [branch]
+    if (rests)
+    {
+        todo = 0u;
+        [loop]
+        for (uint ring = 0u; ring < rings / 8u; ring++)
+        {
+            float radius = RING[ring] * HOLD_REACH * metre;
+            float reach = clamp(select(inner, 0.5f * radius, radius), 2.0f + 2.0f * (float)ring, 160.0f);
+            [unroll]
+            for (uint k = 0u; k < 8u; k++)
+            {
+                int2   p = clamp(pix + int2(round(AT[k] * reach)), 0, last);
+                float2 own = mvTex.SampleLevel(s, (float2(p) + 0.5f) * screenParams.zw, 0.0f).xy * mvScale * screenParams.xy - viewStep;
+                bool   look = (dot(own, own) > HOLD_MOVES * HOLD_MOVES) | any(abs(own - centreOwn) > halfPixel);
+                todo |= select(look, 1u << (8u * ring + k), 0u);
+            }
+        }
+    }
+    [loop]
+    while ((todo != 0u) & (beside < 2u))
+    {
+        uint i = firstbitlow(todo);
+        todo &= todo - 1u;
+#else
     [loop]
     for (uint i = 0u; (i < rings) & (beside < 2u); i++)
     {
+#endif
 #if SHORT_HISTORY
         // Eight taps total. The near four catch a foot, the far four a car already past the contact patch.
         float reach = clamp(select(i < 4u, 0.1f, 0.65f) * HOLD_REACH * metre, 2.0f, 160.0f);
@@ -674,6 +703,21 @@ bool hold_search(Texture2D<float4> zTex, Texture2D<float4> nTex, Texture2D<float
         }
     }
     return any(foundW > 0.0f);
+}
+
+// The four places the search found as steps from the reprojection's own pixel (-2 to 3), three bits each: one word over the rest of the
+// program in place of eight. With eight, the whole program took about a fifth longer, also where nothing is searched (RTX 5080).
+uint hold_pack(int4 x, int4 y, int2 base)
+{
+    uint4 dx = uint4(x - base.x + 2) & 7u;
+    uint4 dy = uint4(y - base.y + 2) & 7u;
+    return dx.x | (dx.y << 3u) | (dx.z << 6u) | (dx.w << 9u) | (dy.x << 12u) | (dy.y << 15u) | (dy.z << 18u) | (dy.w << 21u);
+}
+
+// Along one axis again; `shift`: 0 for x, 12 for y.
+int4 hold_places(uint at, float from, float last, uint shift)
+{
+    return clamp((int)from + int4((at >> (shift + uint4(0u, 3u, 6u, 9u))) & 7u) - 2, 0, (int)last);
 }
 
 // A history's four values: of the reprojection's four pixels (a gather), or of the four the search found.
@@ -1162,8 +1206,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool   holdRests = true;
     int2   holdShift = int2(0, 0);
     bool   holdSpread = false;
-    int4   holdX = 0;
-    int4   holdY = 0;
+    uint   holdAt = 0u;
     int    holdStored = 1;
     uint   holdMask = 0u;
     float  holdBlend = 0.0f;
@@ -1319,6 +1362,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         [branch]
         if (((held & holdRests) | wider) & canSearch)
         {
+            int4   holdX;
+            int4   holdY;
             float4 foundW;
             float4 foundRelDz;
             float4 foundNdot;
@@ -1327,6 +1372,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                             depthRejScale, depthBias, select(wider, 0.0f, HOLD_TIER), select(wider, 1, 2), holdX, holdY, foundW, foundRelDz, foundNdot, foundMeta))
             {
                 holdSpread = true;
+                holdAt = hold_pack(holdX, holdY, basePos);
                 reprojW = foundW;
                 wSum = foundW.x + foundW.y + foundW.z + foundW.w;
                 relDz = foundRelDz;
@@ -1387,7 +1433,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gDiffR;
             float4 gDiffG;
             float4 gDiffB;
-            hold_taps(prevDiffTex, gatherUV, holdSpread, holdX, holdY, gDiffR, gDiffG, gDiffB);
+            hold_taps(prevDiffTex, gatherUV, holdSpread, hold_places(holdAt, prevPixF.x, maxCoord.x, 0u), hold_places(holdAt, prevPixF.y, maxCoord.y, 12u), gDiffR, gDiffG, gDiffB);
             float3 prevDiff = finite_or(weighted_gather_rgb(reprojW, gDiffR, gDiffG, gDiffB) * prevExp, curDiff);
 
             float3 cbMain512 = asfloat(cbMain_d[32].xyz);
@@ -1806,8 +1852,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecR;
             float4 gSpecG;
             float4 gSpecB;
-            hold_taps(prevSpecTex, gatherUV, holdSpread, holdX, holdY, gSpecR, gSpecG, gSpecB);
-            float4 specW = probe_weights(reprojW, hold_signed_depths(prevDepthTex, gatherUV, holdSpread, holdX, holdY));
+            hold_taps(prevSpecTex, gatherUV, holdSpread, hold_places(holdAt, prevPixF.x, maxCoord.x, 0u), hold_places(holdAt, prevPixF.y, maxCoord.y, 12u), gSpecR, gSpecG, gSpecB);
+            float4 specW = probe_weights(reprojW, hold_signed_depths(prevDepthTex, gatherUV, holdSpread, hold_places(holdAt, prevPixF.x, maxCoord.x, 0u), hold_places(holdAt, prevPixF.y, maxCoord.y, 12u)));
             // With no compatible probe history leave the current probe intact.
             if (any(specW > 0.0f))
             {
@@ -1863,7 +1909,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gTR;
             float4 gTG;
             float4 gTB;
-            hold_taps(prevTransTex, gatherUV, holdSpread, holdX, holdY, gTR, gTG, gTB);
+            hold_taps(prevTransTex, gatherUV, holdSpread, hold_places(holdAt, prevPixF.x, maxCoord.x, 0u), hold_places(holdAt, prevPixF.y, maxCoord.y, 12u), gTR, gTG, gTB);
             float4 tw = select((gTR + gTG + gTB) > 0.0f, reprojW, 0.0f);
             float twSum = tw.x + tw.y + tw.z + tw.w;
             if (twSum > 0.0f)

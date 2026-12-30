@@ -7,7 +7,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
-import { t } from '../i18n'
+import { getLanguage, t } from '../i18n'
+import { communityNoticeHtml } from './community.js'
 import strings from './strings.json'
 
 type ProblemCode = 'broken' | 'not64Bit' | 'notDll' | 'unreadable' | 'duplicate' | 'missingDlls'
@@ -562,7 +563,7 @@ export function createModsPage(host: ModsHost): ModsPage {
 
     if(list?.library){
       queueMicrotask(filterLibrary)
-      return libraryView(list.library,lock,rows)
+      return libraryView(list.library,lock,rows)+communityNoticeHtml(getLanguage())
     }
     return `
     <div class="runtimes-stack mods-page${dropping ? ' mods-dropping' : ''}">
@@ -585,6 +586,7 @@ export function createModsPage(host: ModsHost): ModsPage {
       ${renderCallouts()}
       ${compatibility(lock)}
       <section class="card" aria-label="${strings.listLabel}">${rows}</section>
+      ${communityNoticeHtml(getLanguage())}
       ${dropping ? `<div class="mods-drop" aria-hidden="true"><span>${strings.dropTitle}</span></div>` : ''}
     </div>`
   }

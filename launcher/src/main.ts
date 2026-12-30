@@ -17,6 +17,7 @@ import { CUSTOM_RES_BOUNDS, parseCustomResolution } from './custom-resolution'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
 import { allowsNative, parseResolution, recommendedPresetFor, upscalerModeChoices } from './preset'
+import { settleMultiplier, xemfgActive } from './xemfg-multiplier'
 import { MAX_PERCENT, MIN_PERCENT, RENDER_SCALE_PRESETS, customScale, drawnSize, modeOfPercent, percentOfMode, scaleOfMode } from './render-scale'
 import { playSignatureSplash } from './splash'
 import {
@@ -404,6 +405,40 @@ function nativeMfg(): NativeMfg | undefined {
   return config.launch.useMfgUnlocker ? 'found' : 'off'
 }
 
+/** XeMFG makes the frames of the next start: their number is MFG-Unlocker's affair, and Frame Generation stays at 2×. */
+function xemfgCounts(): boolean {
+  return xemfgActive(config.launch, settingValue('frame_generation'), settingValue('frame_generator'))
+}
+
+function xemfgCountText(): string {
+  return isAmdGpu() || isIntelGpu()
+    ? 'XeMFG is on: leave Frame Generation off and choose 3× or 4× in the MFG-Unlocker menu (Backspace) while you play.'
+    : 'XeMFG is on: keep Frame Generation at 2× and choose 3× or 4× in the MFG-Unlocker menu (Backspace) while you play.'
+}
+
+/** Holds a saved 3× or 4× at 2× while XeMFG is on, and brings it back after. */
+function settleXemfgMultiplier(): void {
+  // (A running game has the file open for its own menu: what it chose there is settled when it has ended.)
+  if (!config.paths.dataDir || process?.active) return
+  const gen = settingValue('frame_generator')
+  const chosen = settingValue('frame_generation')
+  const kept = config.launch.fgBeforeXemfg
+  const next = settleMultiplier({
+    active: xemfgCounts(),
+    chosen,
+    kept,
+    offered: gen !== 'fsr' && (gen !== 'xess' || isIntelGpu()),
+  })
+  if (next.kept !== kept) {
+    config.launch.fgBeforeXemfg = next.kept
+    void saveConfig().catch(() => undefined)
+  }
+  if (next.value === chosen) return
+  values.frame_generation = pendingSettingWrites.frame_generation = next.value
+  void flushSettingWrites()
+  setNotice(next.change === 'held' ? xemfgCountText() : 'XeMFG is off: your Frame Generation choice from before is back.')
+}
+
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const above2x = (change: Partial<SegmentedOption>): SegmentedOption[] =>
@@ -414,6 +449,7 @@ function frameGenerationOptions(): SegmentedOption[] {
   if (gen === 'xess' && !isIntelGpu()) {
     return above2x({ disabled: true, title: 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).' })
   }
+  if (xemfgCounts()) return above2x({ disabled: true, title: xemfgCountText() })
   const mfg = nativeMfg()
   return mfg ? above2x({ title: nativeMfgTexts[mfg] }) : segmentedTitleControls.frame_generation
 }
@@ -1003,6 +1039,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   } else {
     void flushSettingWrites(flashMsg)
   }
+
+  settleXemfgMultiplier()
 
   if (key === 'upscaler' || key === 'upscaler_mode' || key === 'texture_detail') {
     scheduleSetupRefresh()
@@ -2174,9 +2212,11 @@ function renderQuickGraphicsInner(): string {
           ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
           : !fgOff && gen === 'fsr'
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : mfg
-              ? nativeMfgTexts[mfg]
-              : 'Inserts generated frames between rendered ones.',
+            : xemfgCounts()
+              ? xemfgCountText()
+              : mfg
+                ? nativeMfgTexts[mfg]
+                : 'Inserts generated frames between rendered ones.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -2454,6 +2494,7 @@ function renderTitleSettingRow(def: Definition): string {
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
+        ${def.key === 'frame_generation' && xemfgCounts() ? `<p class="setting-desc mfg-status" data-state="off">${esc(xemfgCountText())}</p>` : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -4949,6 +4990,7 @@ async function refreshSettings(report = false): Promise<void> {
     else if (backup.status === 'rejected') setNotice(backup.reason, true)
     else setNotice('Reloaded settings.ini from disk.')
   }
+  if (snapshot.status === 'fulfilled') settleXemfgMultiplier()
 }
 
 async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<void> {
@@ -5091,6 +5133,7 @@ async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void
   setNotice()
 
   try {
+    settleXemfgMultiplier()
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
     await invoke<void>('start_process', { config, kind, changes: {}, benchmark })
@@ -5364,6 +5407,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
               ? 'Default'
               : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+  settleXemfgMultiplier()
   refreshSettingsViewPreservingFocus()
   if (key === 'engine') void refreshMfgStatus()
   if (key === 'allowDevUpdates') recheckUpdates()
@@ -5450,7 +5494,14 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_
         ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
         : 'Previous settings.ini restored')
   })
+  // The launcher's own switch goes with the file: PS5 Pro RT turns it on, the other presets off.
+  const steady = values.steady_indirect_light === 'on'
+  if (done && config.launch.steadyLight !== steady) {
+    config.launch.steadyLight = steady
+    await saveConfig().catch(() => undefined)
+  }
   presetBusy = false
+  if (done) settleXemfgMultiplier()
   updateChrome()
   refreshSettingsViewPreservingFocus()
   if (focusId && document.activeElement === document.body) {
@@ -5502,6 +5553,7 @@ async function undoReset(): Promise<void> {
   config.launch = before
   drawSettingsTabContent()
   await saveConfig('Previous settings restored').catch(() => undefined)
+  settleXemfgMultiplier()
 }
 
 type ImportedSettings = { config: Config; values: Values; launchCount: number; settingsCount: number; tequila: string }
@@ -5562,6 +5614,7 @@ async function importSettings(): Promise<void> {
     setNotice(`Imported ${result.settingsCount} graphics settings and ${result.launchCount} launch options. Your previous settings were backed up.`)
   })
   presetBusy = false
+  settleXemfgMultiplier()
   updateChrome()
   refreshSettingsViewPreservingFocus()
 }
@@ -5691,6 +5744,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   drawSettingsTabContent()
   if (launchChanged) await saveConfig(`${tabLabel} reset`)
   await flushSettingWrites(`${tabLabel} reset`)
+  settleXemfgMultiplier()
 }
 
 /* ============================================================================
@@ -7263,7 +7317,11 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (marketPage.change(target)) return
     if (target.dataset.language !== undefined) {
-      void setLanguage(target.value).then(shareLanguage)
+      void setLanguage(target.value).then(() => {
+        shareLanguage()
+        // The page has a line of its own in some languages.
+        if (tab === 'Mods') renderPane()
+      })
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle || target.dataset.vise !== undefined) {

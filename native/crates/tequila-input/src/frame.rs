@@ -616,7 +616,8 @@ pub(crate) fn next() -> Keys {
     if focused && !out {
         strength::frame();
     }
-    let reserved = reader.menu_nav.begin(nav, down);
+    let of_panels = keys::of_panels();
+    let reserved = reader.menu_nav.begin(nav, down).or(of_panels);
     let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST }, reserved);
     let refused = mnk::refused();
     if !refused {
@@ -627,7 +628,7 @@ pub(crate) fn next() -> Keys {
     mnk::update_external_cursor_lock(window);
     let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
-    let raw_keyboard = raw.without(keys::MOUSE);
+    let raw_keyboard = raw.without(keys::MOUSE).without(of_panels);
     let typed = if crate::truekeys() {
         if world || reader.pad_used { PadState::REST } else { stand_in(held.without(keys::MOUSE)) }
     } else {

@@ -1,8 +1,9 @@
 # DualShock 4 sound over Bluetooth (experiment)
 
 Plays the sounds the game has for the controller's speaker (phone, menus, police radio) on a DualShock 4 connected
-over Bluetooth. Nothing else of the game's sound goes there. **Off by default, and not yet tried on a real
-DualShock 4: that is what this page asks for.**
+over Bluetooth. Nothing else of the game's sound goes there. **Off by default.** On a DualShock 4 v2
+(CUH-ZCT2) the speaker played, and rumble worked at the same time. A v1 (CUH-ZCT1), a headset in the jack, and the other steps below
+still need testers.
 
 ## Turn it on
 

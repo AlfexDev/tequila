@@ -39,8 +39,7 @@ use crate::title::get;
 mod lock_opt_eh;
 
 pub(super) fn opt2() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_HOOKS_OPT2"))
+    super::ab::ab_on!("LARP_PC_HOOKS_OPT2")
 }
 
 // Assign a worker once. Collisions after wrap are safe, and reporting doesn't
@@ -1123,6 +1122,7 @@ extern "system" fn frame_ends() -> u64 {
             super::pt::frame(&s.r);
         }
         super::frames::ends(s.r.counts.draws.load(Relaxed));
+        super::ab::frame();
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.
         unsafe {
