@@ -50,6 +50,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **LarpCity** (`gamingwithhomie69/larpcity`), **deebsy**, **SASKOMANDO** & **wh0am-i**: warm pipeline manifest foundation and mod loader support.
 - **PadLights** (`WaterFB/PadLights`): light colours of third-party RGB controllers, used with **WaterFB**'s permission and adapted by **Marc Mas**.
 - **Marc Mas**: DualSense light bar and audio port, DualSense speaker over Bluetooth, controller light settings, Photo Mode pictures, Discord Rich Presence, mod loading order.
+- **DS4 Sound Link** (`abh1shekbana/DS4-Sound-Link` at `8aaede1`, MIT, Copyright (c) 2026 ControllerAudioSwitcher Contributors) and **DSZ - DualSense Zen** (`MaximumFreak`, MIT, Copyright (c) 2026 DSZ contributors): the layout, timing and switching on of the DualShock 4's Bluetooth audio reports (`0x11`, `0x17`), used as documentation for the experiment `LARP_DS4_BT_AUDIO` (`native/crates/tequila-input/src/ds4_audio.rs`). No code of either is in Tequila: DS4 Sound Link's notices trace its SBC encoder to DS4AudioStreamer (`asimonf`), which is GPL-2.0 and not Apache-2.0 as they say, so the encoder here (`sbc.rs`) was written anew from the Bluetooth A2DP specification.
 - **CubanLegend**: FPS caps above 60 without Frame Generation.
 - **moistman7**: ultrawide pause map.
 - **Katkat95**: shader progress speed and time left, launcher top bar, number fields and French texts.

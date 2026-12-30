@@ -270,6 +270,8 @@
 {"name": "LARP_DRIVER_CACHE_WARM", "in": "classic", "about": "LMB v0.8.0 + VODKA v0.9.0-rc.2 runtime-only switches (none change a pipeline description)."},
 {"name": "LARP_DRIVER_THREADS", "in": "native", "about": "Windows puts them on the fast ones as well, beside the threads a frame waits for. LARP_DRIVER_THREADS=1 takes the two highest allowed logical processors.", "value": "1"},
 {"name": "LARP_DROP_UNBUILT_RT", "in": "classic"},
+{"name": "LARP_DS4_BT_AUDIO", "in": "native", "about": "An experiment, off by default: LARP_DS4_BT_AUDIO=speaker or =headset turns it on (there is no telling yet whether a headset is in, so the player says which), LARP_DS4_BT_VOLUME is the controller's volume, 0 to 100.", "value": "speaker"},
+{"name": "LARP_DS4_BT_VOLUME", "in": "native", "about": "LARP_DS4_BT_AUDIO=speaker or =headset turns it on (there is no telling yet whether a headset is in, so the player says which), LARP_DS4_BT_VOLUME is the controller's volume, 0 to 100."},
 {"name": "LARP_DSP_GAIN", "in": "native"},
 {"name": "LARP_DSP_SIMD", "in": "classic"},
 {"name": "LARP_DSTORAGE_BARRIER_PRIO", "in": "native+classic", "about": "From VODKA v0.9.1 (e06be485), GPL-3.0-or-later. LARP_DSTORAGE_BARRIER_PRIO=0 shares the turns between the realtime queues by bytes, as before.", "value": "0"},
