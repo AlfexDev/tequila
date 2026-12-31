@@ -3186,7 +3186,7 @@ mod tests {
         assert!(s.menu.edit.is_none());
         assert_eq!(larp_gpu::hdr::ui_nits(), 203.0);
         let words = larp_gpu::reno4::constants(true, 997.0, 150.0, larp_gpu::hdr::ui_nits()).map(f32::from_bits);
-        assert_eq!([words[0], words[1], words[2], words[13], words[28]], [2.0, 997.0, 203.0, 203.0, 1.0]);
+        assert_eq!([words[0], words[1], words[2], words[13], words[28]], [0.0, 997.0, 203.0, 203.0, 1.0]);
         let saved = std::fs::read_to_string(&s.path).unwrap();
         for line in ["hdr = renodx", "hdr_peak_brightness = 1000", "hdr_paper_white = 150", "vignette = off", "frame_rate = 60", "; launcher edit", "hdr_game_nits = 203"] {
             assert!(saved.lines().any(|l| l == line), "{line}");

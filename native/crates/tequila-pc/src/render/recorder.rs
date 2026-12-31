@@ -6,7 +6,7 @@
 //! `LARP_PC_RECORDER_STATE_DEDUP=0` replays the list's setters for every draw and dispatch, including root arguments.
 //! `LARP_PC_GBUFFER_FAST=0` puts a draw's own table together without asking memory for what it names first ([`super::gbuffer_fast`]).
 //! `LARP_PC_RECORD_OPT=0` uses the general descriptor walk for transient tables and searches each entry's overlap copies separately.
-//! `LARP_PC_RECORDER_OPT=0` restores the general transient word walk and indirect address queries.
+//! `LARP_PC_RECORDER_OPT=0` restores the general transient word walk, indirect address queries and locked padding diagnostics.
 //! `LARP_PC_RECORDER_V2=0` restores the original flag, target, table and root argument walks.
 //!
 //! **Lists.** A list of ours is one of the things a list of the engine's has its queue do (its *token*: the engine goes on taking, closing and
@@ -22,7 +22,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
@@ -69,56 +69,28 @@ const NOTHING: u64 = 1 << 20;
 const NONE: u32 = u32::MAX;
 const PADDED_CONSTANTS: &str = "constants that are read past their end";
 const EXAMPLES: u64 = 6;
-/// Looks at a pipeline object the engine is making that only yield, before the thread sleeps between them.
-const PIPELINE_YIELDS: u32 = 16;
-const PIPELINE_NAP: Duration = Duration::from_micros(100);
-/// A wait longer than this is said, at most once in [`PIPELINE_SAID_EVERY`].
-const PIPELINE_SLOW: Duration = Duration::from_millis(5);
-const PIPELINE_SAID_EVERY: Duration = Duration::from_secs(5);
-/// The recorder's own fixed reasons for [`Renderer::why`]: counted without the lock of the others. (One that is not here is counted under it.)
-const FIXED_WHYS: [&str; 16] = [
-    PADDED_CONSTANTS,
-    "a list of the engine's went before ours was ended",
-    "no list of the engine's to run ours in front of",
-    "no list to take textures home in",
-    "arguments of the card's outside the space",
-    "a pipeline object nobody described",
-    "rectangles drawn in a way we cannot",
-    "fans or quads with indices of their own",
-    "a draw or dispatch without the engine's layout",
-    "a list without a call for the depth bias",
-    "a ready table outside the engine's heap",
-    "constants of a draw the programs cannot name",
-    "a program's constants that are nowhere",
-    "a root constant view of the title's",
-    "samplers out of a table",
-    "a program wants a table the engine's layout does not have",
-];
-
-/// The slots of the ring that show a draw's own constants in the open list, by address and size. Nothing writes such a slot again before the list
-/// ends: none is patched for an overlap, and none is copied from (its view is in the visible heap alone).
-#[derive(Default)]
-struct DrawCbvs(Map<(u64, u32), u32>);
-
-impl DrawCbvs {
-    #[inline]
-    fn slot(&mut self, va: u64, size: u32, make: impl FnOnce() -> u32) -> u32 {
-        *self.0.entry((va, size)).or_insert_with(make)
-    }
-
-    fn holds(&self, slot: u32) -> bool {
-        self.0.values().any(|&s| s == slot)
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
 /// The engine's layout of what shaders write.
 const WRITTEN: u32 = 3;
 /// The pixel program of the distant windows' lights (`PS_DistantWindowEmissivesDeferred`), whose draws the card counts.
 const WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
+
+/// Programs that paint ground tiles / composite skins and pack them into block-compressed textures, plus the two cloth-on-skin passes.
+const PAINTS_A_TILE: u64 = 0x7684_dd77_8f02_c82f;
+const MAKES_BLOCKS: [u64; 8] = [
+    0x829c_b781_768e_05c0,
+    0x542c_f11d_9113_c8ad,
+    0x4e29_6b18_85c3_7b29,
+    0x9598_8cc1_e16f_1d89,
+    0xa2fb_d6dd_5d79_1513,
+    0xba2e_a928_faff_d2b0,
+    0x6c41_60ea_b4a5_73bb,
+    0xdc33_a831_d92a_ddd1,
+];
+
+/// Tile/skin creation steps reuse the same scratch textures without explicit engine barriers between paint, pack, and copy.
+fn waits_for_blocks([compute, _, pixel]: [Option<u64>; 3], dispatch: bool) -> bool {
+    if dispatch { compute.is_some_and(|hash| MAKES_BLOCKS.contains(&hash)) } else { pixel == Some(PAINTS_A_TILE) }
+}
 
 // VK #4360. Only the indirect window mask reads both the culler's arguments and its visible windows.
 fn window_fence(pixel: Option<u64>, enabled: impl FnOnce() -> bool) -> bool {
@@ -426,8 +398,7 @@ pub(crate) struct Renderer {
     pub(crate) counts: Counts,
     pub(super) ready_written: super::hooks::Ready,
     whys: Mutex<HashMap<String, u64>>,
-    /// How often each of [`FIXED_WHYS`] came. `whys` has them too, to say which were kept.
-    fixed_whys: [AtomicU64; FIXED_WHYS.len()],
+    padded_constants: AtomicU64,
 }
 
 /// Makes the numbers since the start ([`Counts`], for all recorders) and those a recorder has counted since it gave its own in ([`Tally`]). A line
@@ -601,7 +572,7 @@ impl Renderer {
             counts: Counts::default(),
             ready_written: Default::default(),
             whys: Mutex::default(),
-            fixed_whys: Default::default(),
+            padded_constants: AtomicU64::new(0),
         })
     }
 
@@ -639,17 +610,6 @@ impl Renderer {
 
     #[cold]
     fn count_why(&self, why: &str) -> u64 {
-        if let Some(i) = FIXED_WHYS.iter().position(|&fixed| fixed == why) {
-            let count = self.fixed_whys[i].fetch_add(1, Relaxed) + 1;
-            if count == 1 {
-                self.count_locked(why);
-            }
-            return count;
-        }
-        self.count_locked(why)
-    }
-
-    fn count_locked(&self, why: &str) -> u64 {
         let mut n = self.whys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = n.get_mut(why) {
             *c += 1;
@@ -747,10 +707,8 @@ impl Renderer {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let mut whys: Vec<(String, u64)> = self.whys.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
-        for (why, count) in &mut whys {
-            if let Some(i) = FIXED_WHYS.iter().position(|&fixed| fixed == why) {
-                *count = n(&self.fixed_whys[i]);
-            }
+        if let Some((_, count)) = whys.iter_mut().find(|(why, _)| why == PADDED_CONSTANTS) {
+            *count += n(&self.padded_constants).saturating_sub(EXAMPLES);
         }
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
@@ -1207,11 +1165,6 @@ pub(crate) struct Recorder {
     v2: bool,
     active: Option<Pipe>,
     open: Option<Open>,
-    /// The descriptor heaps the open list was given when it began. An inline pass of ours puts exactly these back: [`Views::heaps`] may have turned
-    /// to another copy since.
-    heaps: [Option<ID3D12DescriptorHeap>; 2],
-    /// The cuts for raw rays and mirrored distances run inside the open list (`LARP_PC_RAW_INLINE=0`: in lists by themselves, as before).
-    pub(super) raw_inline: bool,
     /// Our list's number and the calls written down of it ([`listing`]).
     number: u64,
     calls: u32,
@@ -1270,7 +1223,6 @@ pub(crate) struct Recorder {
     // A CPU snapshot and the immutable address for this frame. Changes get a new upload.
     hdr_upload: Option<([u32; 36], u64)>,
     ring: DrawViews,
-    draw_cbvs: DrawCbvs,
     /// The first group of the part of a dispatch that is recorded now ([`super::parts`]).
     first_group: u32,
     /// The list that left textures where they were for the next one ([`Open::leads`]).
@@ -1431,8 +1383,6 @@ impl Recorder {
             recorder_opt: super::dlss_inputs::says("LARP_PC_RECORDER_OPT"),
             v2: super::dlss_inputs::says("LARP_PC_RECORDER_V2"),
             open: None,
-            heaps: Default::default(),
-            raw_inline: super::dlss_inputs::says("LARP_PC_RAW_INLINE"),
             token: 0,
             number: 0,
             calls: 0,
@@ -1476,7 +1426,6 @@ impl Recorder {
             piece: (0, PIECE),
             hdr_upload: None,
             ring: DrawViews::new(),
-            draw_cbvs: Default::default(),
             first_group: 0,
             led: 0,
             first_word: None,
@@ -1609,8 +1558,7 @@ impl Recorder {
                     }
                 }
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
-                self.heaps = r.views.heaps();
-                unsafe { open.list.SetDescriptorHeaps(&self.heaps) };
+                unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
                 work::begins(&open);
                 self.open = Some(open);
             }
@@ -1625,7 +1573,6 @@ impl Recorder {
         self.checked = None;
         self.reset_list_state();
         self.runs.clear();
-        self.draw_cbvs.clear();
         self.beside.clear();
         self.longer.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -1658,7 +1605,6 @@ impl Recorder {
         self.went = self.r.views.went();
         self.forget_copies();
         self.runs.clear();
-        self.draw_cbvs.clear();
         self.checked = None;
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         // Forgetting an address does not end a static CBV's execution interval.
@@ -1853,68 +1799,6 @@ impl Recorder {
         self.tracker.memory();
         self.worked = true;
         self.end();
-        true
-    }
-
-    /// As [`Self::aside_at`] for copies only, but inside the open list. Nothing the list has bound changes.
-    ///
-    /// # Safety
-    /// See [`Self::begin`]. `f` records copies and barriers, nothing that binds.
-    #[track_caller]
-    pub(super) unsafe fn inline_copy(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
-        // SAFETY: the caller's.
-        unsafe { self.inline_pass(reads, writes, &[], false, f) }
-    }
-
-    /// As [`Self::aside_reading`] for a compute program of ours, but inside the open list. `f` may set other heaps, a compute signature and a
-    /// pipeline; the list gets its heaps back and everything is bound anew for what comes.
-    ///
-    /// # Safety
-    /// See [`Self::begin`]. `f` changes no state of the list besides those.
-    #[track_caller]
-    pub(super) unsafe fn inline_compute(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
-        // SAFETY: the caller's.
-        unsafe { self.inline_pass(reads, writes, buffers, true, f) }
-    }
-
-    #[track_caller]
-    unsafe fn inline_pass(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], compute: bool, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
-        // SAFETY: the caller's.
-        if !unsafe { self.begin() } {
-            return false;
-        }
-        self.tracker.others();
-        reads.iter().chain(writes).for_each(|t| self.tracker.open(t));
-        let at = Location::caller();
-        let kind = if clock::running().is_some() { clock::ours_kind(at) } else { clock::ASIDE };
-        self.mark(kind, || clock::ours_name(at));
-        // (The list stays the engine's: `Touch::ours` is not ours to say.)
-        if let Some(touch) = self.touch() {
-            reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
-            touch.writes.extend(writes.iter().map(|t| t.id));
-            if !buffers.is_empty() && track_helper_reads() {
-                for &(va, len) in buffers {
-                    touch.bytes(va, len, false);
-                }
-            }
-        }
-        if compute {
-            // While the engine's signatures are still the ones set: its static CBVs end before our writes.
-            self.release_for_write(None);
-            // Earlier writes come before our root views of buffers, which no texture barrier speaks of.
-            self.tracker.memory();
-        }
-        let Some(list) = commands(&self.open, None) else { return false };
-        self.tracker.emit(list);
-        f(list);
-        reads.iter().chain(writes).for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
-        self.tracker.memory();
-        self.worked = true;
-        if compute {
-            // SAFETY: an open list of ours; the heaps it began with.
-            unsafe { state_call!(list, SetDescriptorHeaps(&self.heaps)) };
-            self.reset_list_state();
-        }
         true
     }
 
@@ -2233,7 +2117,7 @@ impl Recorder {
 
     /// A new list has no inherited bindings, even when its COM address is reused.
     /// External passes (including DLSS and PT) record in isolated lists via aside/alone.
-    /// Inline passes that replace heaps or bindings ([`Self::inline_compute`]) must also invalidate these shadows.
+    /// Any future inline bundle or heap replacement must also invalidate these shadows.
     fn reset_list_state(&mut self) {
         self.active = None;
         self.state = 0;
@@ -2332,6 +2216,9 @@ impl Recorder {
             }
             if matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
                 self.wait(Wait::WINDOWS);
+            }
+            if waits_for_blocks(self.hashes(), false) {
+                self.tracker.memory();
             }
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
@@ -2584,6 +2471,9 @@ impl Recorder {
             if sums_exposure(self.hashes()[0]) {
                 self.wait(Wait::SUMS);
             }
+            if waits_for_blocks(self.hashes(), true) {
+                self.tracker.memory();
+            }
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
             let role = self.role();
@@ -2662,7 +2552,7 @@ impl Recorder {
                 // It can decode a buffer record even without creating a UAV view.
                 if role == Role::Measures && r.buffers.has_shadows()
                     && let Some(record) = self.record_at(pipe, 1, 3)
-                    && let Some((address, bytes)) = r.views.bytes_shown(record)
+                    && let Some((address, bytes)) = r.views.own_bytes_shown(record)
                 {
                     r.buffers.invalidate(address, bytes);
                 }
@@ -3105,7 +2995,9 @@ impl Recorder {
             }
             if ctx!(self, at::PIPELINE_WAIT, u8) == 1 {
                 // The engine waits here for its own thread that makes the object.
-                wait_while(|| get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0);
+                while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
+                    std::thread::yield_now();
+                }
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
             let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
@@ -3711,8 +3603,10 @@ impl Recorder {
         let slot = unsafe {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
                 Some((_, size)) => {
+                    let slot = self.ring_slots(1);
                     let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
-                    self.draw_cbv(va, size)
+                    self.r.views.copied(slot, va, size);
+                    slot
                 }
                 None if self.r.views.optimize() => self.r.views.draw_slot(&mut self.ring, c.record),
                 None => {
@@ -3861,8 +3755,11 @@ impl Recorder {
             to.add(size as usize).write_bytes(0, (all - size) as usize);
             self.tally.beside += 1;
             self.tally.beside_bytes += u64::from(all);
-            // A fixed reason: after the warning and the first six examples this is only a counter.
-            self.r.why_of(PADDED_CONSTANTS, || format!("{size} bytes at {address:#x}, read up to {end}"));
+            // Keep the warning and first six examples. Subsequent successful
+            // extensions need only a counter, folded into the report in line().
+            if !self.recorder_opt || self.r.padded_constants.fetch_add(1, Relaxed) < EXAMPLES {
+                self.r.why_of(PADDED_CONSTANTS, || format!("{size} bytes at {address:#x}, read up to {end}"));
+            }
             let va = self.r.views.tables.va + at;
             self.longer.insert((address, size, all), va);
             va
@@ -3892,16 +3789,6 @@ impl Recorder {
         let found = (t.va + at, t.short + at);
         self.beside.insert((address, size), found);
         Some(found)
-    }
-
-    /// A slot of the ring that shows these constants: one the open list has already, else a new one.
-    fn draw_cbv(&mut self, va: u64, size: u32) -> u32 {
-        let (views, ring) = (&self.r.views, &mut self.ring);
-        self.draw_cbvs.slot(va, size, || {
-            let slot = ring.take(views, 1);
-            views.copied(slot, va, size);
-            slot
-        })
     }
 
     /// `count` slots of the ring in a row.
@@ -4124,7 +4011,9 @@ impl Recorder {
                     let c = cell.unwrap_or_else(|| self.cell(n, i, e));
                     let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
                     if let Some((va, size)) = copy {
-                        self.draw_cbv(va, size)
+                        let slot = self.ring_slots(1);
+                        r.views.copied(slot, va, size);
+                        slot
                     } else {
                         r.views.slot_word(slot(self), packed)
                     }
@@ -4476,8 +4365,6 @@ impl Recorder {
                 }
                 return (first, shifts);
             }
-            // A run's views are shader or unordered views, never constants: these have nothing in the heap the copy reads.
-            debug_assert!(from.iter().all(|&slot| !self.draw_cbvs.holds(slot)), "a run of views copies from a draw's constants");
             let first = self.ring.take(&r.views, run.count);
             if r.batch_copy {
                 r.views.copy_many(first, from);
@@ -4505,42 +4392,6 @@ impl Recorder {
             (first, shifts)
         }
     }
-}
-
-/// Waits while `pending`: yields first, as most waits are short, then sleeps between looks.
-fn wait_while(mut pending: impl FnMut() -> bool) {
-    for _ in 0..PIPELINE_YIELDS {
-        if !pending() {
-            return;
-        }
-        std::thread::yield_now();
-    }
-    let began = Instant::now();
-    let mut said = false;
-    while pending() {
-        std::thread::sleep(PIPELINE_NAP);
-        if !said && began.elapsed() > PIPELINE_SLOW {
-            said = true;
-            say_slow_wait();
-        }
-    }
-}
-
-#[cold]
-fn say_slow_wait() {
-    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let now = FIRST.get_or_init(Instant::now).elapsed();
-    if due(&NEXT, now) {
-        tracing::warn!("PC renderer: waiting over {} ms for the engine to make a pipeline object", PIPELINE_SLOW.as_millis());
-    }
-}
-
-/// Whether it may be said at `now`; if so, not again for [`PIPELINE_SAID_EVERY`]. `next`: the millisecond from which it may.
-fn due(next: &AtomicU64, now: Duration) -> bool {
-    let now = now.as_millis() as u64;
-    let from = next.load(Relaxed);
-    now >= from && next.compare_exchange(from, now + PIPELINE_SAID_EVERY.as_millis() as u64, Relaxed, Relaxed).is_ok()
 }
 
 /// slow::begins is an inline flag check. Keep timing and diagnostic formatting
@@ -4653,65 +4504,6 @@ fn short_run_keys_distinguish_order_length_and_null_descriptors() {
     }
     assert_eq!(inline_run(&[NULL; 13]), None);
     assert_eq!(inline_run(&[0; 64]), None);
-}
-
-#[cfg(test)]
-mod pipeline_wait_tests {
-    use super::*;
-
-    #[test]
-    fn a_wait_looks_until_the_object_is_made() {
-        for looks in [1, 2, PIPELINE_YIELDS, PIPELINE_YIELDS + 1, PIPELINE_YIELDS + 3] {
-            let mut seen = 0;
-            wait_while(|| {
-                seen += 1;
-                seen < looks
-            });
-            assert_eq!(seen, looks);
-        }
-    }
-
-    #[test]
-    fn a_wait_sleeps_after_its_yields() {
-        let mut seen = 0;
-        let began = Instant::now();
-        wait_while(|| {
-            seen += 1;
-            seen <= PIPELINE_YIELDS + 5
-        });
-        assert!(began.elapsed() >= PIPELINE_NAP * 5);
-    }
-
-    #[test]
-    fn slow_waits_are_not_said_again_at_once() {
-        let next = AtomicU64::new(0);
-        let every = PIPELINE_SAID_EVERY;
-        assert!(due(&next, Duration::ZERO));
-        assert!(!due(&next, Duration::from_millis(1)));
-        assert!(!due(&next, every - Duration::from_millis(1)));
-        assert!(due(&next, every));
-        assert!(!due(&next, every));
-    }
-}
-
-#[cfg(test)]
-mod draw_cbv_tests {
-    use super::DrawCbvs;
-
-    #[test]
-    fn the_same_constants_share_a_slot_until_cleared() {
-        let mut cache = DrawCbvs::default();
-        let mut next = 0;
-        let mut slot = |cache: &mut DrawCbvs, va, size| cache.slot(va, size, || { next += 1; next });
-        let first = slot(&mut cache, 256, 80);
-        assert_eq!(slot(&mut cache, 256, 80), first);
-        assert_ne!(slot(&mut cache, 512, 80), first);
-        assert_ne!(slot(&mut cache, 256, 96), first);
-        assert!(cache.holds(first));
-        cache.clear();
-        assert!(!cache.holds(first));
-        assert_ne!(slot(&mut cache, 256, 80), first);
-    }
 }
 
 #[cfg(test)]

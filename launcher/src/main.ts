@@ -42,6 +42,8 @@ import {
   icons,
   interfaceOverlayFields,
   isBinarySwitchDef,
+  choiceLabels,
+  choiceOrder,
   keybindGroups,
   launchFields,
   nativeBadgeKeys,
@@ -314,7 +316,7 @@ let outsideGame = false
 /** Only a development build has a benchmark beside its launcher. */
 let benchmarkAvailable = false
 let benchmarkResult: string | null = null
-/** The newest runs of Benchmark v2, the newest first. */
+/** The newest runs of Benchmark V2 (Experimental), the newest first. */
 let flickerRuns: FlickerRun[] = []
 /** The run whose stops are shown: undefined, the newest; null, none. */
 let flickerChosen: string | null | undefined
@@ -329,6 +331,7 @@ let flickerLength = storedScale(localStorage.getItem(FLICKER_LENGTH_KEY))
 /** Where the native engine would find MFGUnlocker.dll. Not looked for while the classic one is chosen. */
 let mfgStatus: MfgStatus | undefined
 let mfgRequest = 0
+let releasesAutoLoaded = false
 
 /* ============================================================================
  * Utilities
@@ -417,6 +420,10 @@ function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
+function isRtx50Gpu(): boolean {
+  return Boolean(hardware?.gpu && /RTX\s*50\d\d/i.test(hardware.gpu))
+}
+
 /** What 3x and 4x of the native engine wait for on an RTX 40. */
 type NativeMfg = 'found' | 'missing' | 'streamline' | 'off'
 
@@ -430,7 +437,7 @@ const nativeMfgTexts: Record<NativeMfg, string> = {
 /** That, or nothing where it is no question: the classic engine makes them without the file, an RTX 50 does by itself. */
 function nativeMfg(): NativeMfg | undefined {
   if (config.launch.engine !== 'native' || !mfgStatus) return undefined
-  if (!isNvidiaGpu() || /RTX\s*50\d\d/i.test(hardware?.gpu ?? '')) return undefined
+  if (!isNvidiaGpu() || isRtx50Gpu()) return undefined
   if (['fsr', 'xess'].includes(settingValue('frame_generator'))) return undefined
   if (!mfgStatus.found) return 'missing'
   if (mfgStatus.streamline === false) return 'streamline'
@@ -598,6 +605,9 @@ function getFieldDimState(key: string): DimState {
   if (key === 'fineHair' && (!isNvidiaGpu() || ['off', 'fsr', 'xess'].includes(up))) {
     return { disabled: true, offHint: 'Only with DLSS or DLAA on a GeForce RTX card.' }
   }
+  if (key === 'dlssInt8' && config.launch.optiscalerXefg) {
+    return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
+  }
   if (key === 'dlssPreset' || key === 'rrPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
@@ -662,6 +672,7 @@ function getFieldDimState(key: string): DimState {
     if (fgOff || gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
   if (key === 'optiscalerXefg') {
+    if (config.launch.dlssInt8 !== 'off' && !['off', 'fsr', 'xess'].includes(up)) return { disabled: true, offHint: 'Disabled while DLSS INT8 Acceleration is active.' }
     if (optiscalerXefgVendor() === 'unknown') return { disabled: true, offHint: 'Requires an NVIDIA, AMD, or Intel GPU with compatible Streamline runtimes.' }
   }
   if (key === 'optiscalerXefgMultiplier') {
@@ -951,6 +962,32 @@ function dismissSmtTip(): void {
     // No storage: see above.
   }
   renderSmtTip()
+}
+
+const UPSCALING_CALLOUT_DISMISS_KEY = 'tequila:dismissedUpscalingCallout'
+let upscalingCalloutDismissedGpu = ''
+try {
+  upscalingCalloutDismissedGpu = localStorage.getItem(UPSCALING_CALLOUT_DISMISS_KEY) ?? ''
+} catch {
+  // No storage: lasts for this session only.
+}
+
+function upscalingCalloutGpuKey(): string {
+  return hardware?.gpu?.trim() || 'default'
+}
+
+function isUpscalingCalloutDismissed(): boolean {
+  return upscalingCalloutDismissedGpu === upscalingCalloutGpuKey()
+}
+
+function dismissUpscalingCallout(): void {
+  upscalingCalloutDismissedGpu = upscalingCalloutGpuKey()
+  try {
+    localStorage.setItem(UPSCALING_CALLOUT_DISMISS_KEY, upscalingCalloutDismissedGpu)
+  } catch {
+    // No storage: session only.
+  }
+  refreshSettingsViewPreservingFocus()
 }
 
 /** The player may have switched it on while the launcher was not in front. */
@@ -1503,6 +1540,7 @@ function updateChrome(): void {
  * ============================================================================ */
 
 function formatChoiceLabel(value: string): string {
+  if (choiceLabels[value]) return choiceLabels[value]
   if (TITLE_CASE[value]) return TITLE_CASE[value]
   if (/^\d+x\d+$/.test(value)) return value.replace('x', '×')
   return value.charAt(0).toUpperCase() + value.slice(1)
@@ -1579,7 +1617,7 @@ function formatSliderReadout(
   if (key === 'first_person_fov' || key === 'third_person_fov') {
     // Where the mark stands while the game's own angle is kept; behind the player that is about 84.
     const usual = key === 'third_person_fov' ? 84 : 90
-    if (val === 'default') return { text: 'Auto (Game)', isDefault: true, index: usual, min: 70, max: 120, pct: ((usual - 70) / 50) * 100 }
+    if (val === 'default') return { text: t('Auto (Game)'), isDefault: true, index: usual, min: 70, max: 120, pct: ((usual - 70) / 50) * 100 }
     const parsed = Number.parseInt(val, 10)
     const clamped = Number.isFinite(parsed) ? Math.min(120, Math.max(70, parsed)) : usual
     return { text: `${clamped}°`, isDefault: false, index: clamped, min: 70, max: 120, pct: ((clamped - 70) / 50) * 100 }
@@ -1733,10 +1771,15 @@ function renderAspectRatioRow(): string {
 
 /** A setting's choices as this console and card can take them. The saved one is never changed for that: the game falls back by itself. */
 function choicesFor(key: string, choices: string[]): string[] {
-  if (key !== 'upscaler_mode') return choices
-  const { console: profile, ultrawide } = config.launch
-  const resolution = askedResolution()
-  return upscalerModeChoices(choices, settingValue(key), allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide, config.launch.engine === 'native', isAmdGpu()))
+  if (key === 'upscaler_mode') {
+    const { console: profile, ultrawide } = config.launch
+    const resolution = askedResolution()
+    return upscalerModeChoices(choices, settingValue(key), allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide, config.launch.engine === 'native', isAmdGpu()))
+  }
+  const order = choiceOrder[key]
+  if (!order) return choices
+  const ordered = order.filter(choice => choices.includes(choice))
+  return [...ordered, ...choices.filter(choice => !ordered.includes(choice))]
 }
 
 function customModeOption(mode: string): [string, string][] {
@@ -2158,6 +2201,25 @@ function renderMfgBannerOnPlay(): string {
   const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
 
   if (!stack.checked) return ''
+
+  if (isRtx50Gpu()) {
+    if (stack.streamlineReady) return ''
+    return `
+      <div class="mfg-inline-bar is-missing">
+        <div class="mfg-inline-info">
+          <span class="dot warn"></span>
+          <span>
+            <strong>Install NVIDIA Streamline</strong>
+            <span class="mfg-inline-sub">Enables native 2×–4× Multi-Frame Generation + Reflex on RTX 50.</span>
+          </span>
+        </div>
+        <div class="mfg-inline-actions">
+          <button type="button" class="btn sm primary" data-action="install-dlss-fg">
+            ${icons.download}<span>Install Streamline</span>
+          </button>
+        </div>
+      </div>`
+  }
 
   if (stack.streamlineReady && stack.mfgReady) {
     const enabled = config.launch.useMfgUnlocker
@@ -2888,8 +2950,11 @@ function renderShareSettings(): string {
 }
 
 function renderUpscalingCallout(): string {
+  if (isUpscalingCalloutDismissed()) return ''
   const nvidia = isNvidiaGpu()
+  const rtx50 = isRtx50Gpu()
   const stack = dlssFgStackState()
+  const dismissBtn = `<button type="button" class="btn sm icon-only ghost" data-action="dismiss-upscaling-callout" title="Dismiss" aria-label="Dismiss">${icons.close}</button>`
 
   if (!nvidia && !config.launch.optiscalerXefg) {
     return `
@@ -2902,6 +2967,7 @@ function renderUpscalingCallout(): string {
         </div>
         <div class="callout-actions">
           <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply FSR 2× Setup</button>
+          ${dismissBtn}
         </div>
       </div>`
   }
@@ -2923,6 +2989,29 @@ function renderUpscalingCallout(): string {
               ? `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg">${icons.download}<span>Install OptiScaler XeFG</span></button>`
               : ''
           }
+          ${dismissBtn}
+        </div>
+      </div>`
+  }
+
+  if (rtx50) {
+    const needsInstall = stack.checked && !stack.streamlineReady
+    return `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.spark}</span>
+          <p class="callout-text">
+            <strong>Native DLSS Multi-Frame Gen (RTX 50):</strong> RTX 50 series GPUs have native 2×–4× Multi-Frame Generation + Reflex built into NVIDIA Streamline — no MFG-Unlocker needed.
+          </p>
+        </div>
+        <div class="callout-actions">
+          ${
+            needsInstall
+              ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install Streamline</span></button>`
+              : ''
+          }
+          <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+          ${dismissBtn}
         </div>
       </div>`
   }
@@ -2933,7 +3022,7 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.8.2</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          <strong>Native DLSS Frame Gen (RTX 20/30/40):</strong> Built-in <strong>MFG-Unlocker v1.8.2</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
         </p>
       </div>
       <div class="callout-actions">
@@ -2943,6 +3032,7 @@ function renderUpscalingCallout(): string {
             : ''
         }
         <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+        ${dismissBtn}
       </div>
     </div>`
 }
@@ -2960,7 +3050,7 @@ function renderDlssRuntimeCallouts(): string {
   const gpu = hardware?.gpu ?? ''
   const features = [
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
-    { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
+    { enabled: nr && isRtx50Gpu(), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
     { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
     { enabled: optiActive, id: 'optiscaler', label: 'OptiScaler v10' },
     { enabled: optiActive, id: 'dlssg-to-xefg', label: 'dlssg-to-xefg' },
@@ -4005,6 +4095,10 @@ function drawSettingsTabContent(): void {
     void refreshBindings()
   }
   if (settingsTab === 'sound') void refreshAudioOutputs()
+  if (settingsTab === 'game' && !releasesList && !releasesLoading && !releasesAutoLoaded && navigator.onLine !== false) {
+    releasesAutoLoaded = true
+    void runAction('load-releases')
+  }
   settingsSearch.stale()
   host.innerHTML = settingsTabHtml(settingsTab, search)
   lightFoundSetting()
@@ -4118,6 +4212,7 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
 
   if (id === 'game') {
     return `
+      ${renderVersionRollbackSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">Startup &amp; General</h3>
         <div class="flat-rows">
@@ -4161,7 +4256,6 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
         </div>
       </div>
       ${renderDiscordRpcSection()}
-      ${renderVersionRollbackSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
         <div class="flat-rows">
@@ -4431,77 +4525,100 @@ function renderRuntimeBadgeHtml(status: string): string {
   return `<span class="dot hollow"></span><span>Missing</span>`
 }
 
-// Both NR variants and VIrage are explicit installs. A missing optional package is normal.
+// Both NR variants and VIrage (plus MFG-Unlocker on RTX 50 when not using XeMFG) are optional installs.
+function isOptionalRuntime(pkg: Package): boolean {
+  if (pkg.id === 'dlss-nr' || pkg.id === 'dlss-nr-compat' || pkg.id === 'virage') return true
+  if (pkg.id === 'mfg' && isRtx50Gpu() && !config.launch.xemfgStandalone) return true
+  return false
+}
+
+function isHiddenIncompatibleRuntime(pkg: Package): boolean {
+  if (pkg.status !== 'Missing') return false
+  if (pkg.id === 'dlss-nr-compat' && isRtx50Gpu()) return true
+  if (pkg.id === 'dlss-nr' && isNvidiaGpu() && !isRtx50Gpu()) return true
+  return false
+}
+
 function standardRuntimes(): Package[] {
-  return packages.filter(
-    pkg => pkg.id !== 'dlss-nr' && pkg.id !== 'dlss-nr-compat' && pkg.id !== 'virage'
-  )
+  return packages.filter(pkg => !isOptionalRuntime(pkg))
 }
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const missingCount = standardRuntimes().filter(p => p.status === 'Missing').length
-  const verifiedCount = standardRuntimes().filter(p => p.status === 'Verified').length
+  const standardPkgs = standardRuntimes()
+  const optionalPkgs = packages.filter(pkg => isOptionalRuntime(pkg) && !isHiddenIncompatibleRuntime(pkg))
+  const missingCount = standardPkgs.filter(p => p.status === 'Missing').length
+  const verifiedCount = standardPkgs.filter(p => p.status === 'Verified').length
   const canInstallAll = missingCount > 0 && !!config.paths.larpExe
 
-  const listHtml = packages.length
-    ? packages
-        .map(pkg => {
-          const isDownloading = runtimeBusy && runtimeProgress?.id === pkg.id
-          const status = isDownloading ? 'Downloading' : pkg.status
-          const installLabel = pkg.status === 'Installed' ? 'Repair' : 'Install'
-          const highlight = runtimeHighlights[pkg.id]
-          const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
-          const dotCls =
-            status === 'Verified'
-              ? 'ok'
-              : status === 'Downloading'
-                ? 'live'
-                : status === 'Installed'
-                  ? 'warn'
-                  : 'hollow'
-          const missingNote = pkg.missing.length ? `Missing: ${pkg.missing.join(', ')}` : ''
-          const mismatchNote = pkg.mismatched.length ? `SHA-256 differs: ${pkg.mismatched.join(', ')}` : ''
+  const renderPkgRow = (pkg: Package, optional: boolean): string => {
+    const isDownloading = runtimeBusy && runtimeProgress?.id === pkg.id
+    const status = isDownloading ? 'Downloading' : pkg.status
+    const installLabel = pkg.status === 'Installed' ? 'Repair' : 'Install'
+    const highlight = runtimeHighlights[pkg.id]
+    const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
+    const dotCls =
+      status === 'Verified'
+        ? 'ok'
+        : status === 'Downloading'
+          ? 'live'
+          : status === 'Installed'
+            ? 'warn'
+            : 'hollow'
+    const unrequestedOptional = optional && pkg.status === 'Missing'
+    const missingNote = !unrequestedOptional && pkg.missing.length ? `Missing: ${pkg.missing.join(', ')}` : ''
+    const mismatchNote = pkg.mismatched.length ? `SHA-256 differs: ${pkg.mismatched.join(', ')}` : ''
+    const installBtnCls = unrequestedOptional ? 'btn sm' : 'btn sm primary'
 
-          return `
-            <article class="runtime-row">
-              <div class="runtime-info">
-                <div class="runtime-title-line">
-                  <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
-                  <h2 class="runtime-title">${esc(pkg.title)}</h2>
-                  ${highlight ? `<span class="runtime-tag">${esc(highlight)}</span>` : ''}
-                  <span class="runtime-folder-tag">${esc(folderDisp)}</span>
-                </div>
-                <p class="runtime-detail">${esc(pkg.detail)}</p>
-                ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
-                ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
-              </div>
-              <div class="runtime-actions">
-                <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
-                ${
-                  pkg.status !== 'Verified'
-                    ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
-                    : ''
-                }
-                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
-                  ${icons.upload}<span>Import</span>
-                </button>
-                <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="Open ${esc(runtimeFolderFor(pkg) || 'runtime folder')}">
-                  ${icons.folder}<span>Folder</span>
-                </button>
-              </div>
-              <div class="runtime-progress-slot" id="progress-${esc(pkg.id)}" hidden>
-                <div class="runtime-progress-meta">
-                  <span id="progress-label-${esc(pkg.id)}"></span>
-                  <span id="progress-pct-${esc(pkg.id)}"></span>
-                </div>
-                <div class="progress-track indeterminate" id="progress-track-${esc(pkg.id)}">
-                  <div class="progress-fill" id="progress-fill-${esc(pkg.id)}"></div>
-                </div>
-              </div>
-            </article>`
-        })
-        .join('')
+    return `
+      <article class="runtime-row">
+        <div class="runtime-info">
+          <div class="runtime-title-line">
+            <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
+            <h2 class="runtime-title">${esc(pkg.title)}</h2>
+            ${highlight ? `<span class="runtime-tag">${esc(highlight)}</span>` : ''}
+            <span class="runtime-folder-tag">${esc(folderDisp)}</span>
+          </div>
+          <p class="runtime-detail">${esc(pkg.detail)}</p>
+          ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
+          ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
+        </div>
+        <div class="runtime-actions">
+          <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
+          ${
+            pkg.status !== 'Verified'
+              ? `<button type="button" class="${installBtnCls}" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
+              : ''
+          }
+          <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
+            ${icons.upload}<span>Import</span>
+          </button>
+          <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="Open ${esc(runtimeFolderFor(pkg) || 'runtime folder')}">
+            ${icons.folder}<span>Folder</span>
+          </button>
+        </div>
+        <div class="runtime-progress-slot" id="progress-${esc(pkg.id)}" hidden>
+          <div class="runtime-progress-meta">
+            <span id="progress-label-${esc(pkg.id)}"></span>
+            <span id="progress-pct-${esc(pkg.id)}"></span>
+          </div>
+          <div class="progress-track indeterminate" id="progress-track-${esc(pkg.id)}">
+            <div class="progress-fill" id="progress-fill-${esc(pkg.id)}"></div>
+          </div>
+        </div>
+      </article>`
+  }
+
+  const anyOptionalPresent = optionalPkgs.some(p => p.status !== 'Missing')
+  const optionalSection = optionalPkgs.length
+    ? `<details class="runtimes-optional"${anyOptionalPresent ? ' open' : ''}>
+        <summary>${esc(t('Optional & Experimental Runtimes ({0})', optionalPkgs.length))}</summary>
+        ${optionalPkgs.map(pkg => renderPkgRow(pkg, true)).join('')}
+      </details>`
+    : ''
+
+  const listHtml = packages.length
+    ? standardPkgs.map(pkg => renderPkgRow(pkg, false)).join('') + optionalSection
     : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure tequila.exe first to inspect runtimes.'}</div>`
 
   return `
@@ -5694,9 +5811,17 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   if (key === 'optiscalerXefg' && value === true) {
     config.launch.useMfgUnlocker = false
     config.launch.xemfgStandalone = false
+    config.launch.dlssInt8 = 'off'
   }
   if ((key === 'useMfgUnlocker' || key === 'xemfgStandalone') && value === true && config.launch.optiscalerXefg) {
+    Object.assign(config.launch, { [key]: false })
     setNotice('Disable OptiScaler + dlssg-to-xefg MFG before enabling MFG-Unlocker.', true)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
+  if (key === 'dlssInt8' && value !== 'off' && config.launch.optiscalerXefg) {
+    config.launch.dlssInt8 = 'off'
+    setNotice('Disable OptiScaler + dlssg-to-xefg MFG before enabling DLSS INT8 Acceleration.', true)
     refreshSettingsViewPreservingFocus()
     return
   }
@@ -5957,7 +6082,7 @@ async function importSettings(): Promise<void> {
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
-    if (!config.launch.optiscalerXefg) {
+    if (!config.launch.optiscalerXefg && !isRtx50Gpu()) {
       config.launch.useMfgUnlocker = true
       void saveConfig('MFG-Unlocker: On').catch(() => undefined)
     }
@@ -6773,6 +6898,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-smt-tip':
       dismissSmtTip()
       break
+    case 'dismiss-upscaling-callout':
+      dismissUpscalingCallout()
+      break
+    case 'open-version-rollback':
+      openVersionRollback()
+      break
     case 'clear-shaders-ask':
       askClearShaders()
       break
@@ -6916,7 +7047,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         break
       }
       const stack = dlssFgStackState()
-      const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
+      const toInstall = isRtx50Gpu()
+        ? ['streamline']
+        : stack.missingIds.length
+          ? stack.missingIds
+          : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
       if (isNvidiaGpu()) {
         applyBestPreset()
@@ -7273,7 +7408,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'show-release-notes':
       if (!updateChecking && !updateInstalling && updateInfo && hasReleaseNotes(updateInfo)) {
-        openReleaseNotes(updateInfo, triggerBtn)
+        openReleaseNotes(updateInfo, triggerBtn, openVersionRollback)
       }
       break
     case 'install-update':
@@ -7375,6 +7510,22 @@ async function switchRelease(entry: ReleaseEntry, fromMenu: boolean): Promise<vo
  * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
  * ============================================================================ */
 
+function openVersionRollback(): void {
+  settingsTab = 'game'
+  if (tab === 'Settings') {
+    drawSettingsTabContent()
+  } else {
+    selectTab('Settings')
+  }
+  if (!releasesList && !releasesLoading) {
+    releasesAutoLoaded = true
+    void runAction('load-releases')
+  }
+  requestAnimationFrame(() => {
+    el('version-rollback-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
 function drawUpdateUi(): void {
   const version = boot?.appVersion || packageVersion
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
@@ -7390,7 +7541,9 @@ function drawUpdateUi(): void {
       railBtn.title = `TEQUILA v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span>`
-      railBtn.title = `TEQUILA v${version} — click to check for updates`
+      railBtn.title = version.includes('-rc')
+        ? `TEQUILA v${version} — click to check for updates or switch/rollback version`
+        : `TEQUILA v${version} — click to check for updates`
     }
   }
 
@@ -7479,7 +7632,9 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     if (info.updateAvailable) {
       updateDismissed = false
     } else if (manual) {
-      setNotice(`TEQUILA v${info.currentVersion} is up to date.`)
+      setNotice(`TEQUILA v${info.currentVersion} is up to date.`, false, [
+        { label: 'Switch / Rollback version', action: 'open-version-rollback' },
+      ])
     }
   } catch (error) {
     if (manual && !updateOutdated) setNotice(error, true)

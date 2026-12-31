@@ -97,10 +97,6 @@ pub(super) const COLD_REST_TIGHT: u64 = 1200;
 pub(super) const COLD_REST_TIGHT_PRESSURE: u64 = 900;
 pub(super) const COLD_REST_ROOMY: u64 = 1800;
 pub(super) const COLD_REST_ROOMY_PRESSURE: u64 = 900;
-/// A target that came back waits twice as long after each return before it may go again, so often at the most.
-const COLD_DOUBLED: u32 = 3;
-/// Targets and depth textures from this size on are to stay on the card ([`keep_target`]).
-const KEEP_TARGET_BYTES: u64 = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColdMode {
@@ -141,32 +137,6 @@ struct ColdMeta {
     returns: u32,
     soon_returns: u32,
     evicted_at: u64,
-}
-
-/// What one look for cold targets may take.
-#[derive(Clone, Copy, Debug)]
-struct Sweep {
-    cap_bytes: u64,
-    /// How much has to go (`u64::MAX`: all the sweep may take).
-    excess: u64,
-    batch: usize,
-    /// Targets that came back and are pinned may go too, once nothing else that is cold is left.
-    last_resort: bool,
-}
-
-/// A large target or depth texture counts for more than what Direct3D gives it by itself when the card has not enough for everybody: what is
-/// drawn to in ordinary memory stalls every frame. `LARP_PC_RT_RESIDENCY_PRIORITY=0`: as Direct3D made it. (If it fails it counts as it did.)
-fn keep_target(device: &ID3D12Device10, resource: &ID3D12Resource, bytes: u64) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if bytes < KEEP_TARGET_BYTES || !*ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_RESIDENCY_PRIORITY")) {
-        return;
-    }
-    let (Ok(device), Ok(memory)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else { return };
-    // SAFETY: a live resource of this device's; both lists live for the call.
-    let raised = unsafe { device.SetResidencyPriority(1, &Some(memory), &D3D12_RESIDENCY_PRIORITY_HIGH) };
-    #[cfg(test)]
-    tests::KEPT_TARGETS.set(tests::KEPT_TARGETS.get() + u32::from(raised.is_ok()));
-    let _ = raised;
 }
 
 /// `LARP_PC_RENDER_IDLE_TARGETS=1`: opt-in release of idle 4K targets (off by default because persistent-descriptor sampling is not tracked on the CPU).
@@ -869,13 +839,11 @@ fn committed(
 /// The first copy into a file texture makes it the engine's own (transfer::side). These come
 /// in bursts of like descriptions throughout play. Keep a few *unused* destinations ready:
 /// a copy can cover just one region, so a retired resource's old pixels cannot be reused.
-struct Spare<R = ID3D12Resource> {
+struct Spare {
     desc: D3D12_RESOURCE_DESC1,
     bytes: u64,
-    resource: R,
+    resource: ID3D12Resource,
     since: Instant,
-    /// When one of this description was last asked for.
-    wanted: Instant,
 }
 
 struct Copies {
@@ -889,25 +857,6 @@ struct Copies {
 impl Copies {
     fn budget(pressure: Pressure, full: bool) -> u64 {
         if full { 0 } else if pressure == Pressure::Normal { 8 << 20 } else { 2 << 20 }
-    }
-
-    /// Whether `bytes` more of `desc` fit under `limit`, and what goes for them: of other descriptions nobody asked for lately, those first that wait
-    /// longest. (If those are not enough, none goes: what is wanted would only take turns.)
-    #[must_use]
-    fn make_room<R>(ready: &mut VecDeque<Spare<R>>, desc: &D3D12_RESOURCE_DESC1, bytes: u64, limit: u64, now: Instant) -> (bool, Vec<Spare<R>>) {
-        let may = |s: &Spare<R>| s.desc != *desc && now.saturating_duration_since(s.wanted) >= spare::OLD;
-        let mut free = limit.saturating_sub(ready.iter().map(|s| s.bytes).sum());
-        let mut gone = Vec::new();
-        if free + ready.iter().filter(|s| may(s)).map(|s| s.bytes).sum::<u64>() < bytes {
-            return (false, gone);
-        }
-        while free < bytes {
-            let Some((i, _)) = ready.iter().enumerate().filter(|(_, s)| may(s)).min_by_key(|(_, s)| s.wanted) else { break };
-            let Some(old) = ready.remove(i) else { break };
-            free += old.bytes;
-            gone.push(old);
-        }
-        (free >= bytes, gone)
     }
 
     fn new(device: ID3D12Device10, share_casts: bool) -> Option<Self> {
@@ -931,10 +880,6 @@ impl Copies {
                 let mut gone = Vec::new();
                 {
                     let mut ready = pool.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok((desc, _)) = &request {
-                        let now = Instant::now();
-                        ready.iter_mut().filter(|s| s.desc == *desc).for_each(|s| s.wanted = now);
-                    }
                     held = ready.iter().map(|s| s.bytes).sum::<u64>();
                     while let Some(old) = ready.pop_front_if(|s| held > limit || s.since.elapsed() >= Duration::from_secs(10)) {
                         held -= old.bytes;
@@ -945,18 +890,8 @@ impl Copies {
                 let Ok((desc, bytes)) = request else { continue };
                 let (_, casts) = cast_formats(desc.Format.0 as u32, false, share_casts, false);
                 // One producer. Other threads can only take from the reserve while the driver works.
-                loop {
-                    let (room, gone) = {
-                        let mut ready = pool.lock().unwrap_or_else(|e| e.into_inner());
-                        if ready.iter().filter(|s| s.desc == desc).count() >= 3 {
-                            break;
-                        }
-                        let made_room = Self::make_room(&mut ready, &desc, bytes, limit.min(budget()), Instant::now());
-                        held = ready.iter().map(|s| s.bytes).sum();
-                        made_room
-                    };
-                    drop(gone);
-                    if !room {
+                while held + bytes <= limit && held + bytes <= budget() {
+                    if pool.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| s.desc == desc).count() >= 3 {
                         break;
                     }
                     let resource = match committed(&device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &casts, None, true) {
@@ -971,8 +906,7 @@ impl Copies {
                     }
                     held += bytes;
                     count.fetch_add(1, Relaxed);
-                    let now = Instant::now();
-                    pool.lock().unwrap_or_else(|e| e.into_inner()).push_back(Spare { desc, bytes, resource, since: now, wanted: now });
+                    pool.lock().unwrap_or_else(|e| e.into_inner()).push_back(Spare { desc, bytes, resource, since: Instant::now() });
                 }
             }
         };
@@ -1684,9 +1618,6 @@ impl Textures {
         if let Some(copies) = refill {
             copies.request(original, own_bytes);
         }
-        if flags & (TARGET | DEPTH) != 0 {
-            keep_target(&self.cards.device, &resource, own_bytes);
-        }
         // (What the engine makes while it starts is one of a kind, or all of the kind at once.)
         if let Some((spares, recipe)) = spares.filter(|_| as_asked && self.frame.load(Relaxed) >= REST_START) {
             spares.ask(recipe, own_bytes);
@@ -1793,21 +1724,9 @@ impl Textures {
         for (plane, twin) in twins.planes.iter_mut().enumerate().take(planes as usize) {
             let format = family(twin_format(format, plane as u32));
             let desc = description(title, format, UNORDERED);
-            // One made ahead is unused, so it holds what a new one holds.
-            let spares = self.cards.spares.as_ref().map(|s| (s, spare::Recipe::new(desc, D3D12_BARRIER_LAYOUT_COMMON, Cow::Borrowed(&[]), None)));
-            let (resource, bytes) = match spares.as_ref().and_then(|(spares, recipe)| spares.take(recipe)) {
-                Some(ready) => ready,
-                None => {
-                    let made = card::again(|| committed(&self.cards.device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &[], None, false), || self.give_back());
-                    let made = made.map_err(|e| e.to_string()).and_then(|r| r.ok_or("nothing came back".into()));
-                    (made.map_err(|e| format!("{title:?}, the one shaders write: {e}"))?, self.size(title, format, UNORDERED))
-                }
-            };
-            if let Some((spares, recipe)) = spares.filter(|_| self.frame.load(Relaxed) >= REST_START) {
-                spares.ask(recipe, bytes);
-            }
-            *twin = Some(resource);
-            twins.bytes += bytes;
+            let made = card::again(|| committed(&self.cards.device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &[], None, false), || self.give_back());
+            *twin = Some(made.map_err(|e| e.to_string()).and_then(|r| r.ok_or("nothing came back".into())).map_err(|e| format!("{title:?}, the one shaders write: {e}"))?);
+            twins.bytes += self.size(title, format, UNORDERED);
         }
         Ok(twins)
     }
@@ -1964,11 +1883,9 @@ impl Textures {
     ///
     /// Nothing else goes. That no list wrote a texture for long does not say that none reads it: programs find it by the number of its place in the
     /// heap, and nobody is told. And the engine draws many things once and keeps them, so one that came back empty would stay empty.
-    ///
-    /// Twins go for `shortfall` bytes at the most, and [`AT_ONCE`] at a time (the last one may go beyond either). The bytes that went.
-    fn trim(&self, now: u64, pressure: Pressure, shortfall: u64) -> u64 {
+    fn trim(&self, now: u64, pressure: Pressure) {
         if !self.thrift.evict || !now.is_multiple_of(LOOKS) {
-            return 0;
+            return;
         }
         let tight = pressure == Pressure::Tight;
         let mut outlived = HashSet::new();
@@ -1982,10 +1899,9 @@ impl Textures {
         if !outlived.is_empty() && let Some(tell) = self.outlived.get() {
             self.counts.outlived.fetch_add(tell(&outlived) as u64, Relaxed);
         }
-        if !tight || shortfall == 0 {
-            return 0;
+        if !tight {
+            return;
         }
-        let most = shortfall.min(AT_ONCE);
         let mut idle: Vec<(u64, usize, Arc<Tex>)> = Vec::new();
         for shard in &self.live.shards {
             let by_object = shard.0.read().unwrap_or_else(|e| e.into_inner());
@@ -1998,7 +1914,7 @@ impl Textures {
         idle.sort_unstable_by_key(|&(used, object, _)| (used, object));
         let (mut count, mut bytes) = (0, 0);
         for (_, object, t) in idle {
-            if bytes >= most {
+            if bytes >= AT_ONCE {
                 break;
             }
             if let Some(went) = self.evict(object, &t) {
@@ -2008,27 +1924,6 @@ impl Textures {
         if count != 0 {
             tracing::info!("PC renderer: the card's memory is short: what shaders write in place of {count} depth textures goes, {} MiB nobody wrote for long", bytes >> 20);
         }
-        bytes
-    }
-
-    /// How much has to leave the card for it to be back where [`super::pressure::reclaim_goal`] wants it.
-    fn shortfall_now(&self) -> u64 {
-        let dedicated = card::get().map_or(0, |c| c.memory);
-        let [used, room] = {
-            let seen = card::seen();
-            if seen[1] != 0 { seen } else { card::memory_used().unwrap_or([0, 0]) }
-        };
-        if room == 0 {
-            // Nothing is known but that it is short: a little at a time.
-            return super::pressure::CUSHION;
-        }
-        // Down to where it no longer counts as short, the way back included ([`card::trim_short`]).
-        let short = card::short().then(|| {
-            let back = if limit::tuned(room) || card::adaptive_trim() { 256 << 20 } else { 0 };
-            limit::margin(room, card::fg_reserve()) + back
-        });
-        let goal = super::pressure::reclaim_goal(room, dedicated, card::governor::cache_target(), short);
-        super::pressure::shortfall(used, super::strayed::known(), goal)
     }
 
     fn failure(&self, why: String) {
@@ -2052,7 +1947,7 @@ impl Textures {
     pub(crate) fn starve(&self, frames: u64) {
         let now = (self.frame.load(Relaxed) + frames).next_multiple_of(LOOKS);
         self.frame.store(now, Relaxed);
-        self.trim(now, Pressure::Tight, u64::MAX);
+        self.trim(now, Pressure::Tight);
     }
 
     /// Twins for a texture no object has.
@@ -2581,13 +2476,13 @@ impl Textures {
 
     #[cfg(test)]
     pub(super) fn reclaim_cold_for_test(&self, tight_card: bool) -> u64 {
-        self.reclaim_cold_with(true, tight_card, Pressure::Normal, false, 0)
+        self.reclaim_cold_with(true, tight_card, Pressure::Normal, false)
     }
 
     /// Reclaims cold alias-pool render targets (`in_pool`, `>= 1 MiB`) back to `NULL` views and `Unborn`
     /// entries when VRAM exceeds the card tier's high-water mark, pinning recurring gameplay targets so
-    /// steady-state play avoids repeated `CreateCommittedResource3` rebirth hitches. `going`: bytes already on their way out in this frame.
-    fn reclaim_cold_alias(&self, going: u64) -> u64 {
+    /// steady-state play avoids repeated `CreateCommittedResource3` rebirth hitches.
+    fn reclaim_cold_alias(&self) -> u64 {
         let mode = cold_mode();
         if mode == ColdMode::Off {
             return 0;
@@ -2611,18 +2506,15 @@ impl Textures {
                 return 0;
             }
         }
-        self.reclaim_cold_with(mode == ColdMode::Always, tight_card, pressure, short, going)
+        self.reclaim_cold_with(mode == ColdMode::Always, tight_card, pressure, short)
     }
 
-    fn reclaim_cold_with(&self, force: bool, tight_card: bool, pressure: Pressure, short: bool, going: u64) -> u64 {
-        let batch = if force || short { COLD_BATCH_TARGETS_URGENT } else { COLD_BATCH_TARGETS };
-        // (Only a refusal is a reason to take all a sweep may: that memory counts as short says by how much.)
-        let refused = short && card::refused();
-        let sweep = if force || refused {
-            Sweep { cap_bytes: 128 << 20, excess: u64::MAX, batch, last_resort: refused }
-        } else if short || pressure == Pressure::Tight {
-            let excess = self.shortfall_now().saturating_sub(going);
-            Sweep { cap_bytes: 64 << 20, excess, batch, last_resort: true }
+    fn reclaim_cold_with(&self, force: bool, tight_card: bool, pressure: Pressure, short: bool) -> u64 {
+        let batch_limit = if force || short { COLD_BATCH_TARGETS_URGENT } else { COLD_BATCH_TARGETS };
+        let (cap_bytes, mut excess) = if force || short {
+            (128 << 20, u64::MAX)
+        } else if pressure == Pressure::Tight {
+            (64 << 20, u64::MAX)
         } else {
             let dedicated = card::get().map_or(0, |c| c.memory);
             let [used, room] = {
@@ -2632,21 +2524,11 @@ impl Textures {
             let (_, target) = super::pressure::target_for(room, dedicated);
             let high_water = target.saturating_mul(if tight_card { 88 } else { 90 }) / 100;
             let over = used >= target;
-            let excess = used.saturating_sub(high_water).max(COLD_MIN_BYTES).saturating_sub(going);
-            Sweep { cap_bytes: if over { 64 << 20 } else { 32 << 20 }, excess, batch, last_resort: false }
+            (if over { 64 << 20 } else { 32 << 20 }, used.saturating_sub(high_water).max(COLD_MIN_BYTES))
         };
-        self.sweep_cold(tight_card, pressure, sweep)
-    }
-
-    /// Cold targets go, the largest first; the pinned ones, if the sweep may take them at all, only after every other one.
-    fn sweep_cold(&self, tight_card: bool, pressure: Pressure, sweep: Sweep) -> u64 {
-        let Sweep { cap_bytes, mut excess, batch: batch_limit, last_resort } = sweep;
-        if excess == 0 {
-            return 0;
-        }
         let now_play = self.play_frame.load(Relaxed);
         let base_rest = cold_base_rest(tight_card, pressure);
-        let mut candidates: Vec<(usize, Arc<Tex>, u64, u64, bool)> = Vec::new();
+        let mut candidates: Vec<(usize, Arc<Tex>, u64, u64)> = Vec::new();
         for shard in &self.live.shards {
             let by_object = shard.0.read().unwrap_or_else(|e| e.into_inner());
             let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
@@ -2660,20 +2542,20 @@ impl Textures {
                     return None;
                 }
                 let m = meta.get(&object).copied().unwrap_or_default();
-                if m.pinned && !last_resort {
+                if m.pinned && !short {
                     return None;
                 }
-                let rest_needed = base_rest << m.returns.min(COLD_DOUBLED);
+                let rest_needed = base_rest << m.returns.min(3);
                 let touched = self.last_touched(t);
-                (now_play.saturating_sub(touched) >= rest_needed).then_some((object, t.clone(), bytes, now_play.saturating_sub(rest_needed), m.pinned))
+                (now_play.saturating_sub(touched) >= rest_needed).then_some((object, t.clone(), bytes, now_play.saturating_sub(rest_needed)))
             }));
         }
         if candidates.is_empty() {
             return 0;
         }
-        candidates.sort_unstable_by_key(|c| (c.4, std::cmp::Reverse(c.2), c.0));
+        candidates.sort_unstable_by_key(|c| (std::cmp::Reverse(c.2), c.0));
         let (mut freed, mut count) = (0u64, 0usize);
-        for (object, candidate, bytes, max_touched, _) in candidates {
+        for (object, candidate, bytes, max_touched) in candidates {
             if freed >= cap_bytes || excess == 0 || count >= batch_limit {
                 break;
             }
@@ -2828,14 +2710,12 @@ impl Textures {
         if !idle.is_empty() && let Some(drops) = &self.drops {
             drops.hand(Release::Twins(idle));
         }
-        let pressure = limit::pressure();
-        let shortfall = if pressure == Pressure::Tight && now.is_multiple_of(LOOKS) { self.shortfall_now() } else { 0 };
-        let went = self.trim(now, pressure, shortfall);
+        self.trim(now, limit::pressure());
         if now % REST_LOOK == 0 {
             self.rest(now);
         }
         if in_world && now.is_multiple_of(COLD_LOOK) {
-            self.reclaim_cold_alias(went);
+            self.reclaim_cold_alias();
         }
     }
 
@@ -2966,11 +2846,6 @@ mod tests {
     use std::sync::mpsc::{Sender, channel};
     use std::thread::{ThreadId, current};
     use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
-
-    thread_local! {
-        /// How often this thread has raised a target's residency priority.
-        pub(super) static KEPT_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
 
     thread_local! {
         /// What another thread does while a texture is made and not known yet ([`Textures::of`]).
@@ -3172,57 +3047,6 @@ mod tests {
         for pressure in [Pressure::Normal, Pressure::Small, Pressure::Tight] {
             assert_eq!(Copies::budget(pressure, true), 0);
         }
-    }
-
-    #[test]
-    fn a_full_copy_reserve_gives_up_what_was_wanted_longest_ago() {
-        let start = Instant::now();
-        let at = |s| start + Duration::from_secs(s);
-        let desc = |width| D3D12_RESOURCE_DESC1 { Width: width, ..Default::default() };
-        let spare = |width, name: u32, s| Spare { desc: desc(width), bytes: 1, resource: name, since: at(0), wanted: at(s) };
-        let mut ready: VecDeque<_> = [spare(1, 10, 2), spare(2, 20, 0), spare(2, 21, 0), spare(3, 30, 6)].into();
-        let mut ask = |width, bytes, s| {
-            let (room, gone) = Copies::make_room(&mut ready, &desc(width), bytes, 4, at(s));
-            (room, gone.iter().map(|s| s.resource).collect::<Vec<_>>())
-        };
-        assert_eq!(ask(4, 1, 4), (false, vec![]), "all were wanted lately");
-        assert_eq!(ask(4, 4, 7), (false, vec![]), "none goes for nothing");
-        assert_eq!(ask(2, 2, 7), (false, vec![]), "a description does not give up its own");
-        assert_eq!(ask(4, 1, 7), (true, vec![20]), "the longest ago, and no more than has to");
-        assert_eq!(ask(4, 1, 7), (true, vec![]));
-        assert_eq!(ask(4, 3, 7), (true, vec![21, 10]));
-        assert_eq!(ready.len(), 1);
-    }
-
-    #[test]
-    fn twins_are_taken_from_what_was_made_ahead() {
-        let Some(gpu) = Gpu::get() else { return };
-        let all = Textures::new(&gpu.device).unwrap();
-        if all.cards.spares.is_none() {
-            return;
-        }
-        all.frame.store(REST_START, Relaxed);
-        let used = || {
-            let line = all.cards.spares.as_ref().unwrap().line();
-            line.split(" made ahead, ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse::<u64>().ok()).unwrap()
-        };
-        let shape = words(3, 256, 256, 3, 1, 53, 1, DEPTH | UNORDERED);
-        let began = Instant::now();
-        for object in 1usize.. {
-            assert!(began.elapsed() < Duration::from_secs(20), "no twin came from the reserve");
-            let t = all.of(object, &shape).unwrap();
-            let (taken, bytes) = (used(), all.bytes_there());
-            assert!(all.to_write(object, &t));
-            let twins = t.twins().unwrap();
-            assert_eq!(all.bytes_there() - bytes, twins.bytes, "counted once");
-            if used() > taken {
-                let desc = description(&t.title, family(twin_format(t.format, 0)), UNORDERED);
-                assert_eq!(twins.bytes, all.size(&t.title, desc.Format.0 as u32, UNORDERED));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
@@ -4106,7 +3930,7 @@ mod tests {
             let said = || std::mem::take(&mut *told.lock().unwrap());
             let at = |frame: u64, pressure| {
                 all.frame.store(frame, Relaxed);
-                all.trim(frame, pressure, u64::MAX);
+                all.trim(frame, pressure);
             };
             let [a, b] = [1, 2].map(|o| all.of(o, &DEEP).unwrap());
             let own = a.bytes();
@@ -4258,7 +4082,7 @@ mod tests {
             assert!(all.line().contains(&format!("{} given up are held yet with", u32::from(evict))), "{}", all.line());
             // Not for long yet; and as long as there is memory they may keep it.
             all.starve(1);
-            all.trim(100 * LOOKS, Pressure::Normal, u64::MAX);
+            all.trim(100 * LOOKS, Pressure::Normal);
             assert!(asked.lock().unwrap().is_empty());
             all.starve(HELD);
             all.starve(HELD);
@@ -4313,76 +4137,6 @@ mod tests {
         assert_eq!(cold_base_rest(true, Pressure::Tight), COLD_REST_TIGHT_PRESSURE);
         assert_eq!(cold_base_rest(false, Pressure::Normal), COLD_REST_ROOMY);
         assert_eq!(cold_base_rest(false, Pressure::Tight), COLD_REST_ROOMY_PRESSURE);
-    }
-
-    /// A target of 4 MiB of the console's alias pool.
-    fn pooled(all: &Textures, object: usize) -> Arc<Tex> {
-        all.mark_alias_object_for_test(object);
-        all.of(object, &words(3, 1024, 1024, 1, 1, 28, 1, TARGET)).unwrap()
-    }
-
-    fn wanting(excess: u64, last_resort: bool) -> Sweep {
-        Sweep { cap_bytes: 64 << 20, excess, batch: COLD_BATCH_TARGETS_URGENT, last_resort }
-    }
-
-    #[test]
-    fn a_small_shortfall_does_not_evict_every_cold_target() {
-        let Some(gpu) = Gpu::get() else { return };
-        if cold_mode() == ColdMode::Off {
-            return;
-        }
-        let all = Textures::new(&gpu.device).unwrap();
-        for object in 1..=4 {
-            pooled(&all, object);
-        }
-        all.advance_play_frame(COLD_REST_ROOMY);
-        let sweep = |excess| all.sweep_cold(false, Pressure::Tight, wanting(excess, true));
-        assert_eq!(sweep(0), 0);
-        sweep(1 << 20);
-        assert_eq!(all.counts.cold_evicted.load(Relaxed), 1);
-        sweep(u64::MAX);
-        assert_eq!(all.counts.cold_evicted.load(Relaxed), 4);
-    }
-
-    #[test]
-    fn a_target_that_came_back_rests_longer_and_goes_last() {
-        let Some(gpu) = Gpu::get() else { return };
-        if cold_mode() == ColdMode::Off {
-            return;
-        }
-        let all = Textures::new(&gpu.device).unwrap();
-        let sweep = |excess, last_resort| all.sweep_cold(false, Pressure::Normal, wanting(excess, last_resort));
-        pooled(&all, 1);
-        all.advance_play_frame(COLD_REST_ROOMY);
-        assert!(sweep(1, false) > 0);
-        // Back at once: pinned.
-        let returned = pooled(&all, 1).id;
-        assert_eq!(all.counts.cold_pinned.load(Relaxed), 1);
-        all.advance_play_frame(2 * COLD_REST_ROOMY - 1);
-        assert_eq!(sweep(u64::MAX, true), 0, "not before twice the rest");
-        let other = pooled(&all, 2).id;
-        all.advance_play_frame(2 * COLD_REST_ROOMY);
-        // What never came back covers the shortfall by itself.
-        assert!(sweep(1, true) > 0);
-        assert!(all.still(1, returned) && !all.still(2, other));
-        assert_eq!(sweep(1, false), 0);
-        assert!(sweep(1, true) > 0 && !all.still(1, returned));
-    }
-
-    #[test]
-    fn large_targets_and_depth_textures_are_raised() {
-        let Some(gpu) = Gpu::get() else { return };
-        let all = Textures::new(&gpu.device).unwrap();
-        let raised = |object, width, flags, format| {
-            let before = KEPT_TARGETS.get();
-            all.of(object, &words(3, width, width, 1, 1, format, 1, flags)).unwrap();
-            KEPT_TARGETS.get() - before
-        };
-        let on = u32::from(crate::render::dlss_inputs::says("LARP_PC_RT_RESIDENCY_PRIORITY"));
-        assert_eq!(raised(1, 2048, TARGET, 28), on);
-        assert_eq!(raised(2, 2048, DEPTH, 40), on);
-        assert_eq!(raised(3, 64, TARGET, 28), 0);
-        assert_eq!(raised(4, 2048, UNORDERED, 28), 0);
     }
 
     fn cases_first() -> [u32; 14] {

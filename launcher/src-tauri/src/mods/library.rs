@@ -29,6 +29,10 @@ struct Package {
     /// from the author's on the next update.
     #[serde(default)]
     defaults: Files,
+    /// Shared runtime DLLs deduplicated against another enabled mod, retained
+    /// so disabling or removing the provider hands them off cleanly.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    shared: Files,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,6 +95,8 @@ pub(crate) struct Overview {
     off_inside: Set<String>,
     /// The files of an enabled package that were deleted outside the manager.
     deleted: Map<String, Vec<String>>,
+    /// The files of an enabled package that were modified outside the manager.
+    modified: Map<String, Vec<String>>,
     /// The enabled packages with no mod file left.
     gone: Set<String>,
     /// Switched off by Play for that reason.
@@ -595,6 +601,67 @@ fn config_file(rel: &str) -> bool {
 /// file, which every other settings file is safe from, deleted files to put
 /// back, and files no one has that the player agreed to replace. A file that was deleted by hand stops no change.
 /// Returns the hashes of the files it changed, before and after.
+/// Keeps enabled non-manual packages owning a single copy of each identical
+/// shared runtime DLL: deduplicates overlaps into `shared`, and hands off any
+/// `shared` DLL whose provider is no longer enabled or installed.
+fn reconcile_shared(lib: &mut Library) {
+    let ids: Vec<String> = lib.packages.keys().cloned().collect();
+    let mut seen: Map<String, String> = Map::new();
+    for id in &ids {
+        let Some(p) = lib.packages.get_mut(id) else {
+            continue;
+        };
+        if !p.enabled || p.manual {
+            continue;
+        }
+        let mut to_share = Vec::new();
+        for (rel, h) in &p.files {
+            if !shared_runtime(install::file_part(rel)) {
+                continue;
+            }
+            let key = filekey(rel);
+            match seen.get(&key) {
+                Some(existing) if existing == h => to_share.push(rel.clone()),
+                None => {
+                    seen.insert(key, h.clone());
+                }
+                _ => {}
+            }
+        }
+        for rel in to_share {
+            if let Some(h) = p.files.remove(&rel) {
+                p.shared.insert(rel, h);
+            }
+        }
+    }
+
+    let mut covered: Set<String> = lib
+        .packages
+        .values()
+        .filter(|p| p.enabled && !p.manual)
+        .flat_map(|p| p.files.keys().map(|rel| filekey(rel)))
+        .collect();
+    for id in &ids {
+        let Some(p) = lib.packages.get_mut(id) else {
+            continue;
+        };
+        if !p.enabled || p.manual || p.shared.is_empty() {
+            continue;
+        }
+        let adopt: Vec<String> = p
+            .shared
+            .keys()
+            .filter(|rel| !covered.contains(&filekey(rel)))
+            .cloned()
+            .collect();
+        for rel in adopt {
+            if let Some(h) = p.shared.remove(&rel) {
+                covered.insert(filekey(&rel));
+                p.files.insert(rel, h);
+            }
+        }
+    }
+}
 fn apply(
     root: &Path,
     old: &Library,
@@ -603,6 +670,7 @@ fn apply(
     notes: &mut Vec<String>,
 ) -> Result<(Files, Files)> {
     assets::mirror(root, new, notes)?;
+    reconcile_shared(new);
     let mut before = placements(&old.packages)?;
     // Older launchers left root assets on disk when disabling a package.
     // Include those placements in the journal so disabling stays reversible.
@@ -657,6 +725,11 @@ fn apply(
         };
         if let Some((_, h)) = a {
             if !h.is_empty() && !actual.is_empty() && *h != actual && !config_file(rel) {
+                if b.is_none() {
+                    bail!(
+                        "{rel} changed outside Mod Manager. Accept the external changes on this mod first to disable or remove it without losing your file."
+                    )
+                }
                 bail!("{rel} changed outside Mod Manager. No files replaced.")
             }
             if actual.is_empty() && h.is_empty() {
@@ -954,14 +1027,14 @@ fn route(
     let mut beside = Vec::new();
     let payload = payload_folder(items, kind);
     let extras = only_extras(items, kind);
-    let companions = extras::Companions::find(items, kind, extras)?;
-    let mut patches = extras::Patches::default();
     if extras {
         notes.push(
             "This package only has files under optional or examples folders, so those were installed."
                 .into(),
         );
     }
+    let companions = extras::Companions::find(items, kind, extras)?;
+    let mut patches = extras::Patches::default();
     let mut shader_id = None;
     // Resolve matching settings even if the archive lists them before the ASI.
     // Key by relative stem so unrelated folders and classic mods stay separate.
@@ -1207,19 +1280,19 @@ fn route(
             "{label} has no supported plugin, script, shader profile or VISE assets{}",
             patches.why_not()
         );
-        let kind = if data.is_empty() {
-            "patch"
-        } else if entries.is_empty() {
-            "vise-assets"
-        } else {
-            "pack"
-        };
         let name = Path::new(label)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(label);
         let key = hex::encode(Sha256::digest(filekey(name).as_bytes()));
-        (format!("{kind}-{}", &key[..16]), name.to_owned())
+        let prefix = if !entries.is_empty() {
+            "pack"
+        } else if data.is_empty() {
+            "patch"
+        } else {
+            "vise-assets"
+        };
+        (format!("{prefix}-{}", &key[..16]), name.to_owned())
     };
     if vise
         && entries
@@ -1281,6 +1354,7 @@ fn route(
         manual: false,
         files,
         defaults,
+        shared: Files::new(),
     })
 }
 /// Carries the settings of `prev` over to its update `p`. An `.ini` the update
@@ -1458,7 +1532,11 @@ fn drop_shared(old: &Library, new: &Library, p: &mut Package, notes: &mut Vec<St
     if provided.is_empty() || !others {
         return;
     }
-    p.files.retain(|rel, _| !provided.contains(rel));
+    for rel in &provided {
+        if let Some(h) = p.files.remove(rel) {
+            p.shared.insert(rel.clone(), h);
+        }
+    }
     notes.push(format!(
         "Skipped {} shared runtime file(s) already provided by installed mods.",
         provided.len()
@@ -1893,7 +1971,6 @@ struct PreviewPackage {
     files: Vec<(String, &'static str)>,
     missing: Vec<String>,
 }
-#[cfg(test)]
 pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
     preview_for(root, sources, None)
 }
@@ -2391,6 +2468,23 @@ fn describe(dir: &Path) -> Result<Overview> {
             if !lost.is_empty() {
                 v.deleted.insert(p.id.clone(), lost);
             }
+            if !p.manual {
+                let mut changed = Vec::new();
+                for (rel, h) in &p.files {
+                    if config_file(rel) || h.is_empty() {
+                        continue;
+                    }
+                    let Ok(path) = check(root, rel) else {
+                        continue;
+                    };
+                    if path.is_file() && digest(&path).is_ok_and(|d| d != *h) {
+                        changed.push(rel.clone());
+                    }
+                }
+                if !changed.is_empty() {
+                    v.modified.insert(p.id.clone(), changed);
+                }
+            }
         }
         // (Settings that cannot be read only lose the button.)
         if !p.manual
@@ -2414,6 +2508,7 @@ fn describe(dir: &Path) -> Result<Overview> {
         p.files
             .retain(|rel, _| entrypoint(rel) || !rel.contains('/'));
         p.defaults.clear();
+        p.shared.clear();
         for h in p.files.values_mut() {
             h.clear()
         }
@@ -2580,6 +2675,43 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             next.packages.get(id).is_some_and(|p| p.enabled && !p.manual),
             "Not installed"
         ),
+        "sync" => {
+            let p = next
+                .packages
+                .get_mut(id)
+                .filter(|p| p.enabled && !p.manual)
+                .context("Not installed")?;
+            let mut synced = 0usize;
+            for (rel, h) in &mut p.files {
+                if config_file(rel) || h.is_empty() {
+                    continue;
+                }
+                let path = check(root, rel)?;
+                if path.is_file() {
+                    let actual = digest(&path)?;
+                    if actual != *h {
+                        *h = remember(root, &path)?;
+                        synced += 1;
+                    }
+                }
+            }
+            if synced > 0 {
+                let title = p.title.clone();
+                save(root, STATE, &next)?;
+                history::record(
+                    root,
+                    format!("Accept changes: {title}"),
+                    &old,
+                    &next,
+                    (Files::new(), Files::new()),
+                );
+                gc::collect(root);
+                notes.push(format!(
+                    "Accepted external changes for {title} ({synced} file(s))."
+                ));
+            }
+            return Ok(notes);
+        }
         "undo" => return Ok(vec![format!("Undone: {}", history::undo(root)?)]),
         "ignore" => {
             // Only the list of dismissed warnings changes, so no file is looked at.
@@ -3435,6 +3567,29 @@ mod tests {
     }
 
     #[test]
+    fn externally_modified_files_are_reported_and_can_be_accepted() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let id = installed(root)?;
+        fs::write(root.join(SCRIPT), "edited by user")?;
+        let view = describe(&root.join("mods"))?;
+        assert_eq!(view.modified.get(&id), Some(&vec![SCRIPT.to_owned()]));
+        let err = action(root, "toggle", &id, "").unwrap_err().to_string();
+        assert!(err.contains("Accept the external changes"), "{err}");
+
+        let notes = action(root, "sync", &id, "")?;
+        assert!(notes.iter().any(|n| n.contains("Accepted external changes")), "{notes:?}");
+        assert!(describe(&root.join("mods"))?.modified.is_empty());
+
+        // Now disabling succeeds and re-enabling restores the user's archived edit.
+        action(root, "toggle", &id, "")?;
+        assert!(!root.join(SCRIPT).exists());
+        action(root, "toggle", &id, "")?;
+        assert_eq!(fs::read_to_string(root.join(SCRIPT))?, "edited by user");
+        Ok(())
+    }
+
+    #[test]
     fn a_manual_mod_that_is_off_is_kept_while_its_copy_is() -> Result<()> {
         let t = tempfile::tempdir()?;
         let root = t.path();
@@ -3738,30 +3893,6 @@ mod tests {
         }
         Ok(())
     }
-    /// A release as its authors pack it: the payload in `bin/`, and beside it
-    /// an installer, a manifest and checksums, the same names for every mod.
-    fn release_folder(root: &Path, name: &str) -> Result<PathBuf> {
-        folder(
-            root,
-            name,
-            &[
-                &format!("bin/scripts/{name}.luau"),
-                &format!("bin/mods/textures/{name}/icon.dgtex"),
-                "Install.bat",
-                "Install.ps1",
-                "installer/engine.ps1",
-                "installer/window.ps1",
-                "installer/setup.json",
-                "installer/icon.png",
-                "vise.mod.json",
-                "SHA256SUMS.txt",
-                "checksums.txt",
-                "INSTALL.txt",
-                "README.md",
-            ],
-            b"x",
-        )
-    }
 
     #[test]
     fn mods_bringing_the_same_runtime_keep_their_own_identity() -> Result<()> {
@@ -3790,8 +3921,13 @@ mod tests {
         // Nothing but provided files: refused as before, not silently emptied.
         let only = folder(&input, "only", &[shared[0]], &dll)?;
         assert!(add(root, &[only], false, None).is_err());
-        // A disabled owner provides nothing.
+        // Disabling Alpha hands the shared runtimes to still-enabled Beta.
         action(root, "toggle", "alphalongname.dll", "")?;
+        let lib = read(root)?;
+        assert!(lib.packages["betalongname.dll"].files.contains_key(shared[0]));
+        assert!(lib.packages["betalongname.dll"].files.contains_key(shared[1]));
+        // Once Beta is disabled too, a disabled owner provides nothing.
+        action(root, "toggle", "betalongname.dll", "")?;
         let third = folder(&input, "d", &["mods/d.dll", shared[0]], &dll)?;
         assert!(add(root, &[third], false, None).is_err());
         Ok(())
@@ -3823,6 +3959,30 @@ mod tests {
         let shown = preview(root, &[normal])?;
         assert_eq!(shown.packages[0].files.len(), 1);
         Ok(())
+    }
+    /// A release as its authors pack it: the payload in `bin/`, and beside it
+    /// an installer, a manifest and checksums, the same names for every mod.
+    fn release_folder(root: &Path, name: &str) -> Result<PathBuf> {
+        folder(
+            root,
+            name,
+            &[
+                &format!("bin/scripts/{name}.luau"),
+                &format!("bin/mods/textures/{name}/icon.dgtex"),
+                "Install.bat",
+                "Install.ps1",
+                "installer/engine.ps1",
+                "installer/window.ps1",
+                "installer/setup.json",
+                "installer/icon.png",
+                "vise.mod.json",
+                "SHA256SUMS.txt",
+                "checksums.txt",
+                "INSTALL.txt",
+                "README.md",
+            ],
+            b"x",
+        )
     }
 
     #[test]
@@ -4372,6 +4532,7 @@ mod tests {
                 manual: false,
                 files: vise_files,
                 defaults: Files::new(),
+                shared: Files::new(),
             },
         );
         save(root, STATE, &old)?;
@@ -4423,6 +4584,7 @@ mod tests {
                 manual: false,
                 files: vise_files,
                 defaults: Files::new(),
+                shared: Files::new(),
             },
         );
         let new = old.clone();
@@ -4437,6 +4599,7 @@ mod tests {
                 ("plugins/vise-luau.asi".into(), "h8".into()),
             ]),
             defaults: Files::new(),
+            shared: Files::new(),
         };
         let mut notes = Vec::new();
         drop_provided(root, &old, &new, &Map::new(), &mut cand, &mut notes)?;
@@ -4488,6 +4651,58 @@ mod tests {
         assert!(root.join("native/packages/atm_mod/plugins/atm-mod.asi").is_file());
         assert!(!root.join("native/scripts/main.luau").exists());
         assert!(!root.join("native/plugins/atm-mod.asi").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_runtime_hands_off_on_disable_and_deduplicates_on_re_enable() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let runtime = pe::sample::dll(&["KERNEL32.dll"]);
+        for (name, script) in [("mod_a", b"return 'a'"), ("mod_b", b"return 'b'")] {
+            let dir = root.join(format!("in/{name}/mods"));
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(format!("{name}.luau")), script)?;
+            fs::write(dir.join("vcruntime140.dll"), &runtime)?;
+        }
+        add(root, &[root.join("in/mod_a")], false, None)?;
+        add(root, &[root.join("in/mod_b")], false, None)?;
+        let lib = read(root)?;
+        let id_a = lib.packages.values().find(|p| p.files.contains_key("mods/mod_a.luau")).unwrap().id.clone();
+        let id_b = lib.packages.values().find(|p| p.files.contains_key("mods/mod_b.luau")).unwrap().id.clone();
+        assert!(lib.packages[&id_a].files.contains_key("mods/vcruntime140.dll"));
+        assert!(!lib.packages[&id_b].files.contains_key("mods/vcruntime140.dll"));
+        assert!(lib.packages[&id_b].shared.contains_key("mods/vcruntime140.dll"));
+        let shared_hash = lib.packages[&id_b].shared["mods/vcruntime140.dll"].clone();
+        assert!(blob(root, &shared_hash)?.is_file());
+        assert!(root.join("mods/vcruntime140.dll").is_file());
+
+        // Disabling Mod A hands vcruntime140.dll to enabled Mod B without deleting it.
+        action(root, "toggle", &id_a, "")?;
+        let lib = read(root)?;
+        assert!(!lib.packages[&id_a].enabled);
+        assert!(lib.packages[&id_b].enabled);
+        assert!(lib.packages[&id_b].files.contains_key("mods/vcruntime140.dll"));
+        assert!(root.join("mods/vcruntime140.dll").is_file());
+
+        // Re-enabling Mod A deduplicates back cleanly without a duplicate-owner error.
+        action(root, "toggle", &id_a, "")?;
+        let lib = read(root)?;
+        let owners: Vec<_> = lib
+            .packages
+            .values()
+            .filter(|p| p.files.contains_key("mods/vcruntime140.dll"))
+            .collect();
+        assert_eq!(owners.len(), 1);
+        assert!(root.join("mods/vcruntime140.dll").is_file());
+
+        // Disabling both removes the runtime from disk; re-enabling Mod B alone restores it.
+        action(root, "toggle", &id_a, "")?;
+        action(root, "toggle", &id_b, "")?;
+        assert!(!root.join("mods/vcruntime140.dll").exists());
+        action(root, "toggle", &id_b, "")?;
+        assert!(root.join("mods/vcruntime140.dll").is_file());
+        assert_eq!(fs::read(root.join("mods/vcruntime140.dll"))?, runtime);
         Ok(())
     }
 

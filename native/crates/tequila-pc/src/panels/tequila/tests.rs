@@ -154,7 +154,7 @@ fn reno4_reset_single_press_preserves_hdr_and_overlay() {
         assert!(saved.lines().any(|s| s == line), "{line} in {saved}");
     }
     let words = crate::reno4::constants(true, 446., 150., 203.).map(f32::from_bits);
-    assert_eq!(&words[..3], &[2., 446., 203.]);
+    assert_eq!(&words[..3], &[0., 446., 203.]);
     press(&mut menu, f1::TOGGLE);
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(folder).unwrap();
@@ -256,6 +256,7 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
         (Bind::SquareDpadDown, "square_dpad_down"),
         (Bind::StickClicks, "stick_clicks"),
         (Bind::SteamGrip, "steam_grip"),
+        (Bind::TriangleDpadDown, "triangle_dpad_down"),
         (Bind::Off, "off"),
     ] {
         press(&mut menu, menu::CONFIRM);

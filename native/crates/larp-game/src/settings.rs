@@ -2379,9 +2379,15 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "pad_first_person",
         "First-person shortcut",
-        "Switch camera for this session. A full trigger keeps both chords free for aiming. Steam Grip uses the upper right paddle.",
+        "Switch camera for this session. A full trigger keeps chords free for aiming. Steam Grip uses the upper right paddle.",
         Ours::PadFirstPerson,
-        &[c("off", 0.0), c("square_dpad_down", 1.0), c("stick_clicks", 2.0), c("steam_grip", 3.0)],
+        &[
+            c("off", 0.0),
+            c("square_dpad_down", 1.0),
+            c("stick_clicks", 2.0),
+            c("steam_grip", 3.0),
+            c("triangle_dpad_down", 4.0),
+        ],
         When::Now,
         Some("LARP_PAD_FIRST_PERSON"),
     ),

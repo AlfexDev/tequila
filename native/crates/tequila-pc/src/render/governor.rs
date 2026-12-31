@@ -174,6 +174,7 @@ static BURST_TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
 static CACHE_TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
 static TIGHT: AtomicBool = AtomicBool::new(false);
 static URGENT: AtomicBool = AtomicBool::new(false);
+static DEMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// Called at frame end, never from the file worker.
 pub(super) fn frame(now: Instant, memory: Option<[u64; 2]>) {
@@ -205,6 +206,7 @@ pub(super) fn frame(now: Instant, memory: Option<[u64; 2]>) {
     CACHE_TARGET.store(cache, Relaxed);
     TIGHT.store(watch.rule.tight, Relaxed);
     URGENT.store(watch.rule.urgent, Relaxed);
+    DEMOTED.store(watch.look.map_or(0, |look| look.local.demoted), Relaxed);
 }
 
 /// The next start does without the heaps that Windows does not leave on the card. (Those of this one are in use.)
@@ -234,6 +236,10 @@ pub(in crate::render) fn tight() -> bool {
 
 pub(super) fn urgent() -> bool {
     URGENT.load(Relaxed)
+}
+
+pub(in crate::render) fn demoted() -> u64 {
+    DEMOTED.load(Relaxed)
 }
 
 /// Append to the existing frame report without another driver call. Ignore old

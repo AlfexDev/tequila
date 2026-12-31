@@ -83,6 +83,7 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "ToggleCursorLock",
     "ToggleFirstPerson",
     "CycleAutoCenter",
+    SCREENSHOT,
 ];
 
 /// Settings from the game's menus or an imported profile with no launcher control.

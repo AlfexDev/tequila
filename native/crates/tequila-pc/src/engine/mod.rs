@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod addon_records;
+mod aim_selection;
 mod at_speed;
 mod audio_cmd_ring;
 mod beside;
@@ -70,6 +71,7 @@ mod masked_stores;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
+pub(crate) mod job_room;
 mod tick_cscene_b;
 pub(crate) mod object_room;
 pub(crate) mod order;
@@ -94,6 +96,7 @@ mod ray_scene;
 mod record32;
 mod record_guard;
 mod record_room;
+mod release_lists;
 mod repairguard;
 mod requests;
 mod rt_gather;
@@ -137,8 +140,8 @@ mod vehcontacts;
 mod vehfree;
 mod vehlock;
 pub mod view_angle;
-mod view_guard;
 pub(crate) mod view_log;
+mod view_guard;
 mod view_watch;
 mod visible;
 mod watchdog_table;
@@ -268,6 +271,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             job_wake::install(base);
         }
         object_room::install(base)?;
+        job_room::install(base)?;
         distance_start = draw_distance::install(base, hooks)?;
         view_watch::install(base);
         // Check the ordered loop before order::install redirects its wait for deferred wakes.
@@ -363,6 +367,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     tick_4da0::install(base);
     addon_records::install(base);
     uploads::install(base);
+    // SAFETY: by contract.
+    unsafe {
+        aim_selection::install(base, image::BYTES);
+        release_lists::install(base);
+    }
     // (The streets' globe lamps light the road from afar as well, on unless `LARP_STREET_LAMPS=0`.)
     let clock = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.weather).map_or(0, |w| base + w.globals.clock);
     // SAFETY: by contract.

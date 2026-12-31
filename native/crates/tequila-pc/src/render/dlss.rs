@@ -358,6 +358,13 @@ impl Drop for Ahead {
     }
 }
 
+type SrKey = ([u32; 2], [u32; 2], Option<u32>);
+
+struct SrReturn {
+    key: SrKey,
+    result: Result<Ahead, String>,
+}
+
 #[derive(Default)]
 struct Asked {
     flags: u32,
@@ -373,11 +380,12 @@ struct Asked {
     /// from a world that has persistently lost its guides.
     drawn: u64,
     ahead: Arc<Mutex<Ahead>>,
-    /// A cold return from RR. The render thread only ever polls this mailbox.
-    returning: Option<Receiver<Ahead>>,
+    /// Async SR creation/recreation via `feature_alone` (dedicated queue + fence).
+    returning: Option<(SrKey, Receiver<SrReturn>)>,
     /// AMD's or Intel's, if that is who does it.
     other: Option<Other>,
-    refused: Option<([u32; 2], [u32; 2], Option<u32>)>,
+    refused: Option<SrKey>,
+    sr_retries: u8,
     /// The last picture of Ray Reconstruction's.
     rebuilt: Option<Rebuilt>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
@@ -1032,28 +1040,33 @@ impl Asked {
         }
     }
 
-    /// The existing private queue path serializes NGX with ONE, then waits for its
-    /// own GPU fence. Never hold the ahead mutex or wait on that queue here.
-    /// An abandoned mailbox drops Ahead, which retires any unclaimed handle.
-    fn start_return(&mut self, device: &ID3D12Device, request: Request) -> bool {
-        if self.returning.is_some() {
+    /// Build SR off the engine command list via `feature_alone` (dedicated queue + fence),
+    /// serializing NGX with ONE without blocking the render thread. An abandoned mailbox
+    /// drops `Ahead`, retiring any unclaimed handle cleanly.
+    fn start_return(&mut self, device: &ID3D12Device, request: Request, key: SrKey) -> bool {
+        if self.returning.as_ref().is_some_and(|(active, _)| *active == key) {
             return true;
         }
+        self.returning = None;
         let (tx, rx) = mpsc::sync_channel(1);
         let device = device.clone();
         let worker = move || {
             let began = Instant::now();
-            match feature_alone(&device, request, false) {
+            let result = match feature_alone(&device, request, false) {
                 Ok(feature) => {
-                    tracing::info!("DLSS: SR ready after RR in {:?}", began.elapsed());
-                    let _ = tx.send(Ahead { feature: Some(feature), rays: None });
+                    tracing::info!("DLSS: SR ready on dedicated queue in {:?}", began.elapsed());
+                    Ok(Ahead { feature: Some(feature), rays: None })
                 }
-                Err(why) => tracing::warn!("DLSS: SR return on its own queue failed, retrying on the engine list: {why}"),
-            }
+                Err(why) => {
+                    tracing::warn!("DLSS: SR creation on dedicated queue failed: {why}");
+                    Err(why)
+                }
+            };
+            let _ = tx.send(SrReturn { key, result });
         };
         match std::thread::Builder::new().name("DLSS SR return".into()).spawn(worker) {
             Ok(_) => {
-                self.returning = Some(rx);
+                self.returning = Some((key, rx));
                 true
             }
             Err(why) => {
@@ -1063,19 +1076,37 @@ impl Asked {
         }
     }
 
-    fn poll_return(&mut self) {
-        let Some(rx) = &self.returning else { return };
+    fn poll_return(&mut self, wanted: SrKey) {
+        if self.returning.as_ref().is_some_and(|(active, _)| *active != wanted) {
+            self.returning = None;
+            self.sr_retries = 0;
+            return;
+        }
+        let Some((_, rx)) = &self.returning else { return };
         match rx.try_recv() {
-            Ok(mut ready) if self.feature.is_none() => {
+            Ok(SrReturn { result: Ok(mut ready), .. }) if self.feature.is_none() => {
                 self.feature = ready.feature.take();
+                self.sr_retries = 0;
+                // Force history reset on the first render with the newly created SR feature.
+                self.last = None;
                 // A toggle back to RR during creation starts a new retention interval.
                 if dlss_inputs::vram_trim() {
                     self.steady = 0;
                 }
             }
+            Ok(SrReturn { key, result: Err(_) }) => {
+                if self.sr_retries == 0 {
+                    self.sr_retries = 1;
+                } else {
+                    self.refused = Some(key);
+                }
+                self.steady = 0;
+            }
             Err(TryRecvError::Empty) => return,
-            // A failed worker gets one normal foreground attempt, not a loop of workers.
-            Err(TryRecvError::Disconnected) => self.steady = 0,
+            Err(TryRecvError::Disconnected) => {
+                self.refused = Some(wanted);
+                self.steady = 0;
+            }
             Ok(_) => {}
         }
         self.returning = None;
@@ -1447,9 +1478,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let fits = |f: &Feature, model: Option<u32>| {
         f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && exposure_fits(f.auto_exposure, f.rays, auto_exposure)
     };
+    let sr_key = (render, output, asked_model());
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
     if asked.other.is_none() {
-        asked.poll_return();
+        asked.poll_return(sr_key);
         let nothing = asked.feature.is_none() && asked.rays.is_none();
         let ahead = asked.ahead.clone();
         let there = if nothing { Some(held_here(&ahead)) } else { ahead.try_lock().ok() };
@@ -1470,7 +1502,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         leave(asked.rays.take());
         asked.last = asked.last.filter(|rays| !*rays);
     }
-    let refused = asked.feature.is_none() && asked.refused == Some((render, output, asked_model()));
+    let refused = asked.feature.is_none() && asked.refused == Some(sr_key);
     let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
     let drawn = super::frames::drawn();
     let draws = drawn.saturating_sub(std::mem::replace(&mut asked.drawn, drawn));
@@ -1512,7 +1544,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let returning = asked.returning.is_some();
     let found = found.filter(|_| !returning);
     let cold = smart_sr() && asked.other.is_none() && asked.feature.is_none() && asked.steady > 0 && !refused;
-    let plainly = menu_or_brief || returning || (found.is_none() && cold);
+    let sr_missing = asked.other.is_none() && asked.feature.is_none() && found.is_none() && !refused;
+    let plainly = menu_or_brief || returning || (found.is_none() && cold) || sr_missing;
     if refused && found.is_none() && !plainly {
         return Err("it was refused for this size and model".into());
     }
@@ -1793,7 +1826,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             asked.rebuilt = None;
-            if plainly || cold || plain_menu {
+            let need_sr = asked.feature.is_none() && !refused;
+            if plainly || cold || plain_menu || need_sr {
                 let format = |f| super::passes::plain(DXGI_FORMAT(f as i32));
                 if dlss_inputs::large(&renderer.device, list, (source, format(color.format)), (target, format(out.format)), render, output) {
                     // (What comes next begins anew.)
@@ -1802,9 +1836,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     if plain_menu {
                         leave(asked.feature.take());
                     }
-                    if cold && !returning && !menu_or_brief && !menu {
+                    if (cold || need_sr) && !returning && !menu_or_brief && !menu {
                         raw::made(false);
-                        if !asked.start_return(&renderer.device, request) {
+                        if !asked.start_return(&renderer.device, request, sr_key) {
                             asked.steady = 0;
                         }
                     } else {
@@ -1825,10 +1859,20 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             // could have rebound the heap since sanitization.
             let reuse = dlss_inputs::rr_gpu_opt() && found.is_none() && !plainly && !cold && asked.feature.is_some();
             if asked.feature.is_none() {
-                match feature(ngx, list.as_raw(), request, false) {
-                    Ok(f) => asked.feature = Some(f),
+                // Always create SR off the engine command list on a dedicated queue + fence.
+                drop(one.take());
+                let created = feature_alone(&renderer.device, request, false);
+                // SAFETY: restore the renderer's descriptor heaps on the aside list after creation;
+                // `reuse` is false here so subsequent compute passes also rebind their root signatures.
+                unsafe { list.SetDescriptorHeaps(&renderer.views.heaps()) };
+                one.get_or_insert_with(|| held(&ONE));
+                match created {
+                    Ok(f) => {
+                        asked.feature = Some(f);
+                        asked.last = None;
+                    }
                     Err(why) => {
-                        asked.refused = Some((render, output, asked_model()));
+                        asked.refused = Some(sr_key);
                         return Err(why);
                     }
                 }
@@ -2198,25 +2242,55 @@ mod tests {
     }
 
     #[test]
-    fn sr_return_is_polled_and_a_failed_worker_gets_a_foreground_retry() {
+    fn sr_return_is_polled_and_refusals_do_not_loop() {
+        let key = ([1280, 720], [1920, 1080], None);
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut asked = Asked { steady: UNWANTED, returning: Some(rx), ..Asked::default() };
-        asked.poll_return();
+        let mut asked = Asked { steady: UNWANTED, returning: Some((key, rx)), ..Asked::default() };
+        asked.poll_return(key);
         assert!(asked.returning.is_some() && asked.feature.is_none());
+        // First explicit failure allows one retry before latching refused.
+        assert!(tx.send(SrReturn { key, result: Err("transient".into()) }).is_ok());
+        asked.poll_return(key);
+        assert_eq!((asked.refused, asked.sr_retries, asked.steady), (None, 1, 0));
+        assert!(asked.returning.is_none() && asked.feature.is_none());
+
+        // Second failure latches refused.
+        let (tx, rx) = mpsc::sync_channel(1);
+        asked.returning = Some((key, rx));
+        assert!(tx.send(SrReturn { key, result: Err("refused".into()) }).is_ok());
+        asked.poll_return(key);
+        assert_eq!(asked.refused, Some(key));
+        assert!(asked.returning.is_none() && asked.feature.is_none());
+
+        // A disconnected (panicked) worker latches refused immediately so it does not respawn infinitely.
+        let (tx, rx) = mpsc::sync_channel(1);
+        asked.refused = None;
+        asked.sr_retries = 0;
+        asked.returning = Some((key, rx));
         drop(tx);
-        asked.poll_return();
-        assert!(asked.returning.is_none() && asked.steady == 0);
+        asked.poll_return(key);
+        assert_eq!((asked.refused, asked.steady), (Some(key), 0));
+        assert!(asked.returning.is_none());
+
+        // Changing resolution or model drops a stale in-flight mailbox cleanly and resets retries.
+        let (_tx, rx) = mpsc::sync_channel(1);
+        asked.sr_retries = 1;
+        asked.returning = Some((key, rx));
+        asked.poll_return(([1920, 1080], [3840, 2160], Some(PRESET_K)));
+        assert!(asked.returning.is_none() && asked.sr_retries == 0);
     }
 
     #[test]
-    fn sr_return_transfers_the_completed_handle_once() {
+    fn sr_return_transfers_the_completed_handle_once_and_resets_history() {
+        let key = ([1280, 720], [1920, 1080], None);
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut asked = Asked { steady: 599, returning: Some(rx), ..Asked::default() };
+        let mut asked = Asked { steady: 599, last: Some(false), returning: Some((key, rx)), ..Asked::default() };
         let feature = Feature { handle: 42, params: 0, render: [1280, 720], output: [1920, 1080], auto_exposure: false, model: None, accepted: 0, rays: false, quality: 2 };
-        assert!(tx.send(Ahead { feature: Some(feature), rays: None }).is_ok());
-        asked.poll_return();
-        asked.poll_return();
+        assert!(tx.send(SrReturn { key, result: Ok(Ahead { feature: Some(feature), rays: None }) }).is_ok());
+        asked.poll_return(key);
+        asked.poll_return(key);
         assert!(asked.returning.is_none());
+        assert_eq!(asked.last, None, "first render with new SR feature must reset history");
         assert_eq!(asked.steady, if dlss_inputs::vram_trim() { 0 } else { 599 });
         asked.steady = STEADY - 1;
         assert!(!asked.idle_sr());

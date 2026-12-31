@@ -35,7 +35,7 @@ own, for the values of a register are weighed alike.
 * **What it binds** stands with form 0. A program that would bind something else in this form has none.
 * **Of ours**, a pixel program has it if its source asks for `PACKED_HALVES` (`shaders/replace/packed_halves.hlsli`); it is then compiled twice.
 * **The renderer** (`Programs::code`) takes both programs of a pair in this form or neither, and only where the card then holds more groups.
-  Only with `LARP_MESH_PACK=1` (or `all`): it is off by itself, for pictures flickered with it.
+  `LARP_MESH_PACK=0`: never.
 
 ### Programs written by hand
 

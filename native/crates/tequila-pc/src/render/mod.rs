@@ -331,6 +331,12 @@ pub(crate) fn card_memory_pressure() -> (bool, bool) {
     match limit::pressure() { limit::Pressure::Normal => (false, false), limit::Pressure::Small => (true, false), limit::Pressure::Tight => (false, true) }
 }
 
+/// Free local VRAM bytes from the last frame-end sample (`None` when unknown or refused).
+pub(crate) fn card_memory_headroom() -> Option<u64> {
+    let [used, room] = card::seen();
+    (room != 0).then(|| room.saturating_sub(used))
+}
+
 /// The card's name.
 pub(crate) fn card_name() -> Option<String> {
     figures::card_name()

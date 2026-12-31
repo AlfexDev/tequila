@@ -26,13 +26,11 @@ const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
-/// The memory governor's cache target brings thinning forward by no more than this.
-const EARLIEST: u64 = 512 * MIB;
-/// Under the governor, a level taken for card memory is held until there is so much room below the target.
-const RELEASE: u64 = 256 * MIB;
-/// Budgets of a roomy card between which its headroom widens ([`roomy_margin`]).
-const WIDEN_FROM: u64 = 10 << 30;
-const WIDE_FROM: u64 = 11 << 30;
+const DEMOTED_LEVEL_THREE: u64 = 256 * MIB;
+const DEMOTED_LEVEL_FOUR: u64 = 1024 * MIB;
+const DEMOTED_HOLD: u64 = 64 * MIB;
+const SUSTAINED_OVERSHOOT_FRAMES: u32 = 120;
+const ZERO_FREE_FRAMES: u32 = 30;
 
 /// Whether the dynamic VRAM pressure & tier guard is active (`LARP_VRAM_GUARD=0` or `PROSECCO_STREAM6=0` disables).
 pub(crate) fn enabled() -> bool {
@@ -67,8 +65,6 @@ pub(super) fn is_tight_card(dedicated: u64, room: u64) -> bool {
 /// On `< 10 GiB` cards, caps the streaming/cache ceiling at 85% of physical dedicated VRAM
 /// (~5,032 MiB on 5,920 MiB RTX 4050; ~6,963 MiB on 8 GiB) with a `max(effective / 12, 384 MiB)`
 /// headroom margin (~4,613 MiB target on 6 GB), preventing WDDM paging.
-///
-/// Larger cards keep `room - margin`, with `margin` from [`roomy_margin`].
 pub(super) fn target_for(room: u64, dedicated: u64) -> (u64, u64) {
     if room == 0 {
         return (0, 0);
@@ -82,47 +78,8 @@ pub(super) fn target_for(room: u64, dedicated: u64) -> (u64, u64) {
         let margin = (effective / 12).max(384 * MIB);
         (effective, effective.saturating_sub(margin))
     } else {
-        (room, room.saturating_sub(roomy_margin(room)))
-    }
-}
-
-/// Headroom under the budget of a card of 10 GiB or more:
-/// - `narrow = max(room / 32, 256 MiB)`, which is all there is up to a budget of [`WIDEN_FROM`] (10 GiB);
-/// - `wide = clamp(room / 16, 768 MiB, limit::ROOMY_HEADROOM)` from [`WIDE_FROM`] (11 GiB) on;
-/// - in between a straight line from one to the other, so that a budget that moves by a few MiB does not move the target by hundreds.
-///
-/// `wide` never passes [`super::limit::ROOMY_HEADROOM`], the free memory below which `limit::Pressure` calls such a card tight. So mips are not
-/// thinned for card memory, nor anything evicted to reach the target, while the worker still sees no pressure (up to a budget of 32 GiB; beyond it
-/// `narrow` is the larger one, as it always was).
-fn roomy_margin(room: u64) -> u64 {
-    let narrow = (room / 32).max(256 * MIB);
-    let wide = (room / 16).clamp(768 * MIB, super::limit::ROOMY_HEADROOM);
-    let step = WIDE_FROM - WIDEN_FROM;
-    let into = room.saturating_sub(WIDEN_FROM).min(step);
-    narrow + (u128::from(wide.saturating_sub(narrow)) * u128::from(into) / u128::from(step)) as u64
-}
-
-/// What an eviction for a shortfall takes beyond it, so that the next look does not find the card over its target again.
-pub(super) const CUSHION: u64 = 64 * MIB;
-
-/// The use of card memory that evictions aim for: the target of [`target_for`], brought down to the memory governor's `cache_target` by
-/// [`EARLIEST`] at the most (as [`card_floor_for`] starts thinning), and, while the card counts as short, below `room - short_margin`.
-pub(super) fn reclaim_goal(room: u64, dedicated: u64, cache_target: u64, short_margin: Option<u64>) -> u64 {
-    let (_, target) = target_for(room, dedicated);
-    let goal = governed_target(target, cache_target);
-    short_margin.map_or(goal, |margin| goal.min(room.saturating_sub(margin)))
-}
-
-fn governed_target(target: u64, cache_target: u64) -> u64 {
-    if cache_target == u64::MAX { target } else { target.min(cache_target.max(target.saturating_sub(EARLIEST))) }
-}
-
-/// How much has to go: nothing at or below `goal`, else what is over it and [`CUSHION`]. What Windows moved off the card (`demoted`) counts as used.
-pub(super) fn shortfall(used: u64, demoted: u64, goal: u64) -> u64 {
-    let demoted = if demoted >= super::strayed::WORTH_A_WORD { demoted } else { 0 };
-    match used.saturating_add(demoted).saturating_sub(goal) {
-        0 => 0,
-        over => over.saturating_add(CUSHION),
+        let margin = (room / 32).max(256 * MIB);
+        (room, room.saturating_sub(margin))
     }
 }
 
@@ -148,6 +105,14 @@ struct Sample {
     refused: u64,
     pool_milli: u64,
     card_floor: Option<u32>,
+    /// WDDM demoted or DXGI Local/NonLocal budget-overage bytes (`0` when none).
+    demoted: u64,
+    /// Dedicated usage exceeds the effective streaming ceiling.
+    overshoot: bool,
+    /// Zero free local VRAM (`used >= room` or allocation refused).
+    zero_free: bool,
+    /// Card has `< 10 GiB` dedicated VRAM (or budget when dedicated is unknown).
+    tight_card: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +123,8 @@ struct Pressure {
     calm: u32,
     bounces: u32,
     since_lower: u32,
+    overshoot_frames: u32,
+    zero_free_frames: u32,
 }
 
 impl Default for Pressure {
@@ -174,11 +141,29 @@ impl Pressure {
         calm: 0,
         bounces: 0,
         since_lower: u32::MAX,
+        overshoot_frames: 0,
+        zero_free_frames: 0,
     };
 
     fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
-        let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor.unwrap_or(0) };
+        if s.overshoot {
+            self.overshoot_frames = self.overshoot_frames.saturating_add(1);
+        } else {
+            self.overshoot_frames = 0;
+        }
+        if s.zero_free {
+            self.zero_free_frames = self.zero_free_frames.saturating_add(1);
+        } else {
+            self.zero_free_frames = 0;
+        }
+        let mut floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor.unwrap_or(0) };
+        let demotion_counts = s.tight_card || s.overshoot || s.card_floor.unwrap_or(0) > 0;
+        if (demotion_counts && s.demoted > DEMOTED_LEVEL_FOUR) || self.zero_free_frames >= ZERO_FREE_FRAMES {
+            floor = MOST_PRESSURE;
+        } else if (demotion_counts && s.demoted > DEMOTED_LEVEL_THREE) || self.overshoot_frames >= SUSTAINED_OVERSHOOT_FRAMES {
+            floor = floor.max(3);
+        }
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
@@ -196,12 +181,13 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        let full_holds = s.pool_milli >= 900
-            && match s.card_floor {
-                None => true,
-                Some(0) => false,
-                Some(_) => self.level <= self.refused_level.max(CARD_OVER_MOST),
-            };
+        let full_holds = (s.demoted >= DEMOTED_HOLD && (s.tight_card || s.card_floor != Some(0)))
+            || (s.pool_milli >= 900
+                && match s.card_floor {
+                    None => true,
+                    Some(0) => false,
+                    Some(_) => self.level <= self.refused_level.max(CARD_OVER_MOST),
+                });
         if full_holds || self.level == floor {
             self.calm = 0;
             return None;
@@ -246,28 +232,8 @@ fn step_tier(old: u32, cool: u32, now: u32) -> (u32, u32) {
 
 #[inline]
 fn over_budget_floor(tight_card: bool) -> u32 {
-    // On < 10 GiB cards, keep nearest camera band whole unless the title's streaming pool actually refuses.
+    // On < 10 GiB cards, start at level 2 and escalate to 3/4 on sustained overshoot, demotion, or zero free VRAM.
     if tight_card { CARD_OVER_MOST } else { MOST_PRESSURE }
-}
-
-/// The least level card memory asks for. While the memory governor trims (`cache_target` below `u64::MAX`), what Windows moved out counts
-/// against the card a second time, as room it evidently does not have, and thinning starts near the governor's cache target.
-fn card_floor_for([used, room]: [u64; 2], dedicated: u64, cache_target: u64, demoted: u64, level: u32) -> u32 {
-    let (effective, target) = target_for(room, dedicated);
-    let governed = cache_target != u64::MAX;
-    let demoted = if governed && demoted >= super::strayed::WORTH_A_WORD { demoted } else { 0 };
-    let used = used.saturating_add(demoted);
-    if used > effective {
-        return over_budget_floor(is_tight_card(dedicated, room));
-    }
-    let target = governed_target(target, cache_target);
-    if used > target {
-        CARD_OVER_MOST
-    } else if governed && used > target.saturating_sub(RELEASE) {
-        level.min(CARD_OVER_MOST)
-    } else {
-        0
-    }
 }
 
 static LEVEL: AtomicU32 = AtomicU32::new(0);
@@ -417,9 +383,24 @@ pub(crate) fn frame() {
         TIER_COOL.store(0, Relaxed);
     }
 
-    let demoted = super::strayed::known();
-    let cache_target = card::governor::cache_target();
-    let card_floor = memory.map(|m| card_floor_for(m, dedicated, cache_target, demoted, LEVEL.load(Relaxed)));
+    let tight_card = memory.is_some_and(|[_, room]| is_tight_card(dedicated, room));
+    let (card_floor, overshoot, zero_free) = match memory {
+        Some([used, room]) => {
+            let (effective, target) = target_for(room, dedicated);
+            let floor = if used > effective {
+                over_budget_floor(tight_card)
+            } else if used > target {
+                CARD_OVER_MOST
+            } else {
+                0
+            };
+            (Some(floor), used > effective, used >= room || card::refused())
+        }
+        None => (None, false, card::refused()),
+    };
+    let demoted = card::governor::demoted()
+        .max(super::strayed::known())
+        .max(card::memory_overage());
 
     let [pool_used, pool_budget, refused_total] = crate::system::streamed_pressure_sample().unwrap_or([0; 3]);
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -430,7 +411,7 @@ pub(crate) fn frame() {
     } else {
         (u128::from(pool_used) * 1000 / u128::from(pool_budget)) as u64
     };
-    if let Some(next) = state.0.step(Sample { refused, pool_milli, card_floor }) {
+    if let Some(next) = state.0.step(Sample { refused, pool_milli, card_floor, demoted, overshoot, zero_free, tight_card }) {
         LEVEL.store(next, Relaxed);
         let [used_mb, eff_mb, target_mb] = memory.map_or([0; 3], |[u, r]| {
             let (eff, tgt) = target_for(r, dedicated);
@@ -441,8 +422,8 @@ pub(crate) fn frame() {
             tier = TIER.load(Relaxed),
             used_mb,
             target_mb,
-            demoted_mb = demoted >> 20,
             effective_budget_mb = eff_mb,
+            demoted_mb = demoted >> 20,
             pool_mb = pool_used >> 20,
             pool_budget_mb = pool_budget >> 20,
             refused,
@@ -472,9 +453,9 @@ pub(crate) fn line() -> String {
 mod tests {
     use super::*;
 
-    const PRESSED: Sample = Sample { refused: 100, pool_milli: 1000, card_floor: Some(0) };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: Some(0) };
-    const OVER_TARGET: Sample = Sample { card_floor: Some(CARD_OVER_MOST), ..CALM };
+    const PRESSED: Sample = Sample { refused: 100, pool_milli: 1000, card_floor: Some(0), demoted: 0, overshoot: false, zero_free: false, tight_card: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: Some(0), demoted: 0, overshoot: false, zero_free: false, tight_card: false };
+    const OVER_TARGET: Sample = Sample { card_floor: Some(CARD_OVER_MOST), tight_card: true, ..CALM };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -499,6 +480,51 @@ mod tests {
     }
 
     #[test]
+    fn tight_card_escalates_on_sustained_overshoot_demotion_and_zero_free() {
+        // Sustained overshoot above effective budget escalates level 2 -> 3.
+        let mut p = Pressure::default();
+        let overshoot = Sample { overshoot: true, ..OVER_TARGET };
+        assert_eq!(run(&mut p, overshoot, SUSTAINED_OVERSHOOT_FRAMES - 1), [1, 2]);
+        assert_eq!(run(&mut p, overshoot, RAISE_FRAMES), [3]);
+        // Clearing overshoot drops back to level 2 while still over target.
+        assert_eq!(run(&mut p, OVER_TARGET, LOWER_FRAMES * 2), [2]);
+
+        // Demoted > 256 MiB escalates to level 3; > 1 GiB escalates to level 4 on tight cards.
+        let mut p = Pressure::default();
+        let tight_calm = Sample { tight_card: true, ..CALM };
+        let demoted_mid = Sample { demoted: DEMOTED_LEVEL_THREE + 1, ..tight_calm };
+        assert_eq!(run(&mut p, demoted_mid, RAISE_FRAMES * 4), [1, 2, 3]);
+        // Cannot step down while significant demotion remains (>= DEMOTED_HOLD).
+        let held_demoted = Sample { demoted: DEMOTED_HOLD, ..tight_calm };
+        assert_eq!(run(&mut p, held_demoted, LOWER_FRAMES * 10), [0u32; 0]);
+        // Demoted > 1 GiB escalates to level 4.
+        let demoted_high = Sample { demoted: DEMOTED_LEVEL_FOUR + 1, ..tight_calm };
+        assert_eq!(run(&mut p, demoted_high, RAISE_FRAMES), [4]);
+        assert_eq!(run(&mut p, held_demoted, LOWER_FRAMES * 10), [0u32; 0]);
+        // Residual demotion below DEMOTED_HOLD (e.g. after alt-tab) steps cleanly back down to 0.
+        let residual_demoted = Sample { demoted: DEMOTED_HOLD - 1, ..tight_calm };
+        assert_eq!(run(&mut p, residual_demoted, LOWER_FRAMES * 16), [3, 2, 1, 0]);
+        let tiny_demoted = Sample { demoted: 1, ..tight_calm };
+        assert_eq!(run(&mut p, tiny_demoted, LOWER_FRAMES * 4), [0u32; 0]);
+
+        // Roomy >= 10 GiB cards with free VRAM ignore residual demotion bytes for both escalation and hold.
+        let mut large = Pressure::default();
+        let large_demoted = Sample { demoted: DEMOTED_LEVEL_FOUR + 1, tight_card: false, card_floor: Some(0), overshoot: false, ..CALM };
+        assert_eq!(run(&mut large, large_demoted, RAISE_FRAMES * 8), [0u32; 0]);
+        assert_eq!(run(&mut large, PRESSED, RAISE_FRAMES * 2), [1, 2]);
+        assert_eq!(run(&mut large, large_demoted, LOWER_FRAMES * 8), [1, 0]);
+
+        // Zero free VRAM for ZERO_FREE_FRAMES consecutive frames escalates to level 4.
+        let mut p = Pressure::default();
+        let zero = Sample { zero_free: true, ..OVER_TARGET };
+        assert_eq!(run(&mut p, zero, ZERO_FREE_FRAMES - 1), [1, 2]);
+        // A single non-zero frame resets the streak.
+        assert_eq!(run(&mut p, OVER_TARGET, 1), [0u32; 0]);
+        assert_eq!(run(&mut p, zero, ZERO_FREE_FRAMES - 1), [0u32; 0]);
+        assert_eq!(run(&mut p, zero, RAISE_FRAMES * 2), [3, 4]);
+    }
+
+    #[test]
     fn target_for_caps_tight_cards_at_85_percent_of_dedicated_vram() {
         // 6 GB RTX 4050 (5,920 MiB dedicated, 5,632 MiB SIX_ROOM): streaming ceiling 5,032 MiB, target ~4,613 MiB.
         let (eff6, tgt6) = target_for(5632 * MIB, 5920 * MIB);
@@ -510,71 +536,7 @@ mod tests {
         // 12 GB RTX 5070 (12,282 MiB dedicated, 11,147 MiB DXGI budget): keeps full DXGI budget.
         let (eff12, tgt12) = target_for(11_147 * MIB, 12_282 * MIB);
         assert_eq!(eff12, 11_147 * MIB);
-        assert_eq!(tgt12, eff12 - roomy_margin(eff12));
-    }
-
-    #[test]
-    fn roomy_cards_keep_more_free_and_smaller_budgets_as_before() {
-        for room in [7_121, 9_318, 10_000, 10_240].map(|mib: u64| mib * MIB) {
-            assert_eq!(roomy_margin(room), (room / 32).max(256 * MIB), "{room}");
-        }
-        assert_eq!(roomy_margin(11_264 * MIB), 768 * MIB);
-        assert_eq!(roomy_margin(14_336 * MIB), 896 * MIB);
-        assert_eq!(roomy_margin(23_369 * MIB), 1024 * MIB);
-        // No jump on the way up, and more budget never lowers the target.
-        let mut last = 0;
-        for mib in 10_000..12_000 {
-            let target = mib * MIB - roomy_margin(mib * MIB);
-            assert!(target >= last && (last == 0 || target - last <= MIB), "{mib}");
-            last = target;
-        }
-    }
-
-    #[test]
-    fn only_what_is_over_the_goal_has_to_go() {
-        let goal = 10_000 * MIB;
-        assert_eq!(shortfall(goal - MIB, 0, goal), 0);
-        assert_eq!(shortfall(goal, 0, goal), 0);
-        assert_eq!(shortfall(goal + 10 * MIB, 0, goal), 10 * MIB + CUSHION);
-        assert_eq!(shortfall(goal - 100 * MIB, 300 * MIB, goal), 200 * MIB + CUSHION);
-        // Crumbs that Windows moved out do not count.
-        assert_eq!(shortfall(goal, super::super::strayed::WORTH_A_WORD - 1, goal), 0);
-
-        let (card, room) = (16_045 * MIB, 14_481 * MIB);
-        let (_, target) = target_for(room, card);
-        assert_eq!(reclaim_goal(room, card, u64::MAX, None), target);
-        assert_eq!(reclaim_goal(room, card, target - 100 * MIB, None), target - 100 * MIB);
-        assert_eq!(reclaim_goal(room, card, 1, None), target - EARLIEST);
-        assert_eq!(reclaim_goal(room, card, u64::MAX, Some(2_000 * MIB)), room - 2_000 * MIB);
-        assert_eq!(reclaim_goal(room, card, u64::MAX, Some(MIB)), target);
-    }
-
-    #[test]
-    fn a_16_gb_card_thins_for_demoted_memory_only_while_the_governor_trims() {
-        let (card, room) = (16_045 * MIB, 14_481 * MIB);
-        let floor = |used: u64, target: u64, demoted: u64, level| {
-            let target = if target == u64::MAX { target } else { target * MIB };
-            card_floor_for([used * MIB, room], card, target, demoted * MIB, level)
-        };
-        let governor = 13_521;
-        for demoted in [320, 544] {
-            // Below the DXGI target of 13,576 MiB.
-            assert_eq!(floor(13_500, governor, demoted, 0), CARD_OVER_MOST);
-            // Governor off or only watching: as before.
-            assert_eq!(floor(13_500, u64::MAX, demoted, 0), 0);
-        }
-        assert_eq!(floor(13_800, governor, 704, 2), MOST_PRESSURE);
-        // The governor's target alone never takes the nearest band.
-        assert_eq!(floor(13_600, governor, 0, 0), CARD_OVER_MOST);
-        assert_eq!(floor(13_550, u64::MAX, 0, 0), 0);
-        // A level is held in the 256 MiB below the target, and not raised there.
-        assert_eq!([0, 1, 2, 4].map(|level| floor(13_400, governor, 0, level)), [0, 1, 2, 2]);
-        assert_eq!(floor(13_200, governor, 0, 2), 0);
-        // A much lower governor target moves the start by 512 MiB at most.
-        assert_eq!(floor(13_000, 12_000, 0, 0), 0);
-        assert_eq!(floor(13_100, 12_000, 0, 0), CARD_OVER_MOST);
-        // Much demoted with plenty of room is left alone.
-        assert_eq!(floor(8_000, governor, 2_370, 0), 0);
+        assert_eq!(tgt12, eff12 - (eff12 / 32).max(256 * MIB));
     }
 
     #[test]

@@ -21,17 +21,14 @@ use std::time::Duration;
 use super::super::dlssg::{self, Feature, Work};
 use super::super::fsrfg::{self, Context};
 use super::super::generate::{self, Copies, Generator, Lie, One, View};
-use super::super::{pace, warp};
+use super::super::warp;
 use super::*;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 
 /// Failures one after the other until it is left alone.
 const ENOUGH: u32 = 8;
-/// The longest the thread that shows pictures sleeps without looking at what waits: the engine's next frame may bring an earlier one. So much is
-/// left for the last part of a wait too, which [`pace::hold_to`] ends on time.
-const NAP: Duration = Duration::from_millis(2);
-/// How often the card is asked whether it has made a frame's first picture.
-const ASKS: Duration = Duration::from_micros(500);
+/// Windows wakes a thread somewhat late: the end of a wait is not slept.
+const AWAKE: Duration = Duration::from_micros(1200);
 
 /// Whether neural rendering and DLSS's pictures are made beside the engine's next frame.
 pub(super) fn beside() -> bool {
@@ -300,22 +297,18 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
         }
         let done = s.air.done(s.windows());
         let now = Instant::now();
-        // (A timed wait on the condition ends on Windows' coarse tick: it is only for when nothing waits, and the timed ones are [`pace`]'s.)
-        match s.generated.pace.next() {
-            None => drop(wake.wait_timeout(s, Duration::from_millis(500))),
-            Some(_) if !s.generated.pace.begins(done, now) => {
-                drop(s);
-                pace::sleep_to(now + ASKS, Duration::ZERO);
-            }
+        let sleeps = match s.generated.pace.next() {
+            None => Duration::from_millis(500),
+            Some(_) if !s.generated.pace.begins(done, now) => Duration::from_micros(500),
             // (Asked again: it may have been put off.)
             Some(_) => match s.generated.pace.next().map(|at| at.saturating_duration_since(now)) {
-                Some(left) if left > NAP => {
-                    drop(s);
-                    pace::sleep_to(now + (left - NAP).min(NAP), Duration::ZERO);
-                }
+                Some(left) if left > AWAKE => left - AWAKE,
                 Some(left) if !left.is_zero() => {
                     drop(s);
-                    pace::hold_to(now + left);
+                    while now.elapsed() < left {
+                        std::thread::yield_now();
+                    }
+                    continue;
                 }
                 _ => {
                     if let Some(one) = s.generated.pace.due(now) {
@@ -346,9 +339,11 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                             note(&mut s.whys, format!("a generated frame: {why}"));
                         }
                     }
+                    continue;
                 }
             },
-        }
+        };
+        drop(wake.wait_timeout(s, sleeps));
     }
 }
 
@@ -878,7 +873,7 @@ impl State {
         // SAFETY: a plain query.
         let (buffer, view) = &chain.targets[unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize];
         let over = pictures.over.as_ref().zip(pictures.of.3).map(|(t, (_, format))| Part { texture: t, format, bright: frame.over_bright });
-        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white(), shines: hdr::laid_as_light(chain.bright, pictures.of.0) };
+        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white(), shines: hdr::laid_as_light(chain.bright) };
         // SAFETY: an open list of ours; the buffer, our pictures (kept with the list) and the panels' sheets live until it has run.
         unsafe {
             barrier(&list, buffer, Use::Shown, Use::Target);

@@ -2725,7 +2725,15 @@ mod tests {
             env_value(def, " 3200x1350 "),
             Some(larp_game::settings::size(3200, 1350))
         );
+        assert_eq!(
+            env_value(def, "1920x1080"),
+            Some(larp_game::settings::size(1920, 1080))
+        );
         assert_eq!(env_value(def, "3201x1350"), None);
+        assert_eq!(env_value(def, "3200x1351"), None);
+        assert_eq!(env_value(def, "0x0"), None);
+        assert_eq!(env_value(def, "1920x0"), None);
+        assert_eq!(env_value(def, "0x1080"), None);
         assert_eq!(env_value(def, "320x240"), None);
         assert_eq!(env_value(def, "not-a-size"), None);
     }

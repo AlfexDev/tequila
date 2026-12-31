@@ -4695,7 +4695,7 @@ mod tests {
     }
 
     #[test]
-    fn ray_reconstruction_runs_e_from_balanced_up_and_f_below_unless_asked_otherwise() {
+    fn ray_reconstruction_runs_d_unless_asked_otherwise() {
         use super::{RR_PRESET_E, RR_PRESET_F, performance_mode, perf_quality, rr_preset_hints, rr_render_preset};
         const RR_PRESET_D: u32 = 4;
         for ratio in [1.0, 0.667, 0.58, 0.5, 0.333] {

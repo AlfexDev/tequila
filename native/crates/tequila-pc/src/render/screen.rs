@@ -603,16 +603,13 @@ impl State {
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let white = chain.white();
             let ui = over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright });
-            // Streamline's frames may have the window's buffer drawn already, in one draw with the HUD-less picture.
-            let mut drawn = false;
             let turned = match (&mut chain.streamline, &mut told) {
                 (Some(through), Some(told)) if told.tells() => {
                     let picture = Part { texture, format: format_of_it, bright };
                     let (device, pass, warp, keeps, holds) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps, &mut flight.holds);
                     through.records(told, Record {
                         device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps, holds,
-                        shines: hdr::laid_as_light(chain.bright, picture_is),
-                        ui, panes: &panes, sheets: &mut self.sheets, done, window: (buffer, *view), drawn: &mut drawn,
+                        ui, panes: &panes, sheets: &mut self.sheets, done,
                     })
                 }
                 _ if self.generated.on() || chain.intel.is_some() => None,
@@ -637,19 +634,14 @@ impl State {
                     hold(&mut flight.holds.copies, &mut flight.keeps, kept.copies);
                 }
             }
-            if drawn {
-                // (The mask's draw and Streamline's tagging came after it: the panels go into the window's buffer again.)
-                Pass::aim(&list, &[*view], canvas);
-            } else {
-                barrier(&list, buffer, Use::Shown, Use::Target);
-                let laid = Laid {
-                    under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
-                    over: ui,
-                    white,
-                    shines: hdr::laid_as_light(chain.bright, picture_is),
-                };
-                self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
-            }
+            barrier(&list, buffer, Use::Shown, Use::Target);
+            let laid = Laid {
+                under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
+                over: ui,
+                white,
+                shines: hdr::laid_as_light(chain.bright),
+            };
+            self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
             let want_shot = self.shots.wants(frame);
             let clean_photo = want_shot && self.shots.photo(frame);
             let mut now = Use::Target;
@@ -730,7 +722,7 @@ impl State {
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
         tickhold::synced_to(if makes || chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();
-        let paced = paces_itself(self.generated.on(), chain.intel.is_some(), makes, dlss, chain.streamline.is_some());
+        let paced = self.generated.on() || chain.intel.is_some() || makes;
         let (done, mut more) = match &mut chain.intel {
             Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
             None => (out.present(paced, false), 0),
@@ -743,15 +735,10 @@ impl State {
         }
         done?;
         frames::given_with(more);
+        super::rr::sync_glass_rays();
         self.shown += 1;
         Ok(true)
     }
-}
-
-/// Whether a present is left to whoever paces the generated pictures, without [`refresh::wait`] before it. While DLSS's are asked for through Streamline's
-/// buffers that is also so of a frame shown alone: a wait on the screen's refreshes before such a present made runs of frames of 50 ms and more.
-fn paces_itself(ours: bool, intels: bool, makes: bool, dlss: bool, streamlines: bool) -> bool {
-    ours || intels || makes || dlss && streamlines
 }
 
 impl Drop for State {
@@ -1619,8 +1606,6 @@ impl PanelSlots {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Draw {
     Picture,
-    /// The picture into two targets at once: without the interface, and with it.
-    Split,
     Coverage,
     Panel,
     InlinePanel,
@@ -1657,7 +1642,7 @@ impl Pass {
             tracing::warn!(step, why, format = format.0, "PC renderer: overlay prewarm step failed");
             failed.push(step);
         };
-        for (draw, step) in [(Draw::Picture, "picture"), (Draw::Split, "two targets"), (Draw::InlinePanel, "inline panel"), (Draw::Panel, "CBV panel")] {
+        for (draw, step) in [(Draw::Picture, "picture"), (Draw::InlinePanel, "inline panel"), (Draw::Panel, "CBV panel")] {
             if draw == Draw::Panel && self.pane_signature.is_none() {
                 continue;
             }
@@ -1779,7 +1764,6 @@ impl Pass {
         let pixel: &[u8] = match draw {
             Draw::Coverage => include_bytes!("../../shaders/screen_ui_alpha.dxil"),
             Draw::Picture => TEXEL,
-            Draw::Split => include_bytes!("../../shaders/screen_split.dxil"),
             _ if format == DXGI_FORMAT_R8_UNORM => include_bytes!("../../shaders/screen_ui_pane.dxil"),
             _ => PANE,
         };
@@ -1796,9 +1780,6 @@ impl Pass {
             ..Default::default()
         };
         desc.RTVFormats[0] = format;
-        if draw == Draw::Split {
-            (desc.NumRenderTargets, desc.RTVFormats[1]) = (2, format);
-        }
         let blend = &mut desc.BlendState.RenderTarget[0];
         blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         if pane {
@@ -1885,58 +1866,6 @@ impl Pass {
         format: DXGI_FORMAT,
         laid: &Laid,
     ) -> Result<(), String> {
-        // SAFETY: the caller's.
-        unsafe { self.draw_into(device, list, n, &[target], canvas, picture, format, laid) }
-    }
-
-    /// [`Self::draw`] into two targets at once: `bare` gets the picture without [`Laid::over`], `shown` with it.
-    ///
-    /// # Safety
-    /// As [`Self::draw`].
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_split(
-        &mut self,
-        device: &ID3D12Device,
-        list: &ID3D12GraphicsCommandList7,
-        n: u32,
-        [bare, shown]: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        canvas: Canvas,
-        picture: [u32; 2],
-        format: DXGI_FORMAT,
-        laid: &Laid,
-    ) -> Result<(), String> {
-        // SAFETY: the caller's.
-        unsafe { self.draw_into(device, list, n, &[bare, shown], canvas, picture, format, laid) }
-    }
-
-    /// Binds what the draw and the panels over it go into.
-    ///
-    /// # Safety
-    /// An open list; live views of targets in the render-target layout.
-    unsafe fn aim(list: &ID3D12GraphicsCommandList7, targets: &[D3D12_CPU_DESCRIPTOR_HANDLE], canvas: Canvas) {
-        // SAFETY: the caller's.
-        unsafe {
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
-            list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);
-            list.OMSetRenderTargets(targets.len() as u32, Some(targets.as_ptr()), false, None);
-        }
-    }
-
-    /// # Safety
-    /// As [`Self::draw`].
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_into(
-        &mut self,
-        device: &ID3D12Device,
-        list: &ID3D12GraphicsCommandList7,
-        n: u32,
-        targets: &[D3D12_CPU_DESCRIPTOR_HANDLE],
-        canvas: Canvas,
-        picture: [u32; 2],
-        format: DXGI_FORMAT,
-        laid: &Laid,
-    ) -> Result<(), String> {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
@@ -1946,8 +1875,7 @@ impl Pass {
         const RENODX: u32 = 64;
         const LUT_GRADED: u32 = 128;
         let coverage = format == DXGI_FORMAT_R8_UNORM;
-        let draw = if coverage { Draw::Coverage } else if targets.len() == 2 { Draw::Split } else { Draw::Picture };
-        let pipeline = self.pipeline(device, format, draw)?;
+        let pipeline = self.pipeline(device, format, if coverage { Draw::Coverage } else { Draw::Picture })?;
         let beside_the_window = coverage || n >= IN_THE_AIR as u32;
         if !beside_the_window {
             // Both the ordinary and generated present call draw once before all their lay calls.
@@ -2025,7 +1953,10 @@ impl Pass {
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-            Self::aim(list, targets, canvas);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
             list.DrawInstanced(3, 1, 0, 0);
         }
         Ok(())
@@ -2217,8 +2148,7 @@ fn chain_setup_warms_the_first_panel_and_format_changes_before_any_overlay() {
         if warm {
             assert_eq!(has(Draw::Panel), cbv);
             assert!(has(Draw::InlinePanel));
-            assert!(has(Draw::Split));
-            assert_eq!(s.pass.made.len(), 3 + usize::from(cbv));
+            assert_eq!(s.pass.made.len(), 2 + usize::from(cbv));
             assert_eq!(s.pass.slots.pages.len(), 1);
             let (page, _) = &s.pass.slots.pages[0];
             // SAFETY: both references are held by the screen.
@@ -2254,20 +2184,6 @@ fn chain_setup_warms_the_first_panel_and_format_changes_before_any_overlay() {
     // SAFETY: created on this thread and no longer used for presents.
     unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
     assert_eq!(gpu.complaints(), Vec::<String>::new());
-}
-
-#[test]
-fn a_frame_shown_alone_through_streamline_waits_for_no_refresh_while_dlss_is_asked_for() {
-    // (Ours, Intel's, made: none of these, as for a menu or a frame with nothing to be made of.)
-    assert!(paces_itself(false, false, false, true, true));
-    // Streamline's buffers without DLSS's pictures, DLSS asked for with the ordinary ones, and neither: as before.
-    assert!(!paces_itself(false, false, false, false, true));
-    assert!(!paces_itself(false, false, false, true, false));
-    assert!(!paces_itself(false, false, false, false, false));
-    // Whoever generates still paces its own.
-    assert!(paces_itself(true, false, false, false, false));
-    assert!(paces_itself(false, true, false, false, false));
-    assert!(paces_itself(false, false, true, true, true));
 }
 
 #[test]

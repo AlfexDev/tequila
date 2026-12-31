@@ -98,6 +98,7 @@ export interface LaunchOptions {
   /** The Debug tab's text, one variable to a line. */
   debugVars: string
   rtFarObjects: boolean
+  consoleDetail: boolean
   sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
@@ -126,7 +127,7 @@ export interface LaunchOptions {
   fgCamera: string
   /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
   frameCap: string
-  /** Updates may also be the pre-release builds of Ememas07/tequila. On by default. */
+  /** Updates may also be the pre-release builds of Ememas07/tequila. Opt-in. */
   allowDevUpdates: boolean
 }
 

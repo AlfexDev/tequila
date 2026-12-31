@@ -76,24 +76,20 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     };
     let mut task = [0; 0xcfc];
     let mut update = [0; 0x25d];
-    let mut unpack = [0; 0x24];
-    let task_ok = check(
+    if !check(
         TASK,
         &mut task,
         "473ed0eb9618699d0f359a8ba76231639b0c6a60610eee9271c942610b0dcb49",
-    );
-    let update_ok = check(
+    ) || !check(
         UPDATE,
         &mut update,
         "b2287ec69e731328e5c1ce387689cea5ae5d3ba463662e8a1950565a6b2f6e28",
-    );
-    let unpack_ok = check(
+    ) || !check(
         UNPACK,
-        &mut unpack,
+        &mut [0; 0x24],
         "abf2cbad830a07a0ae83b0d52bd7317ef1d6fe763e4c6996cebd5a2d711581ab",
-    );
-    if !task_ok || !update_ok || !unpack_ok {
-        tracing::warn!(task_ok, update_ok, unpack_ok, "{SWITCH}: scene worker code differs, keeping retail");
+    ) {
+        tracing::warn!("{SWITCH}: scene worker code differs, keeping retail");
         return Ok(());
     }
     let sites = [

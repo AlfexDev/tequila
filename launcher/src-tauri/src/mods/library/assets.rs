@@ -56,7 +56,7 @@ fn runner(root: &Path, lib: &Library) -> bool {
 /// What Native reads from its own folder.
 fn mirrored(rel: &str) -> bool {
     recognized(rel)
-        || ["scripts/", "plugins/", "profiles/"]
+        || ["scripts/", "plugins/", "profiles/", "packages/"]
             .iter()
             .any(|a| rel.starts_with(a))
         || bundle::private(rel).is_some()

@@ -2047,7 +2047,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[cfg(windows)]
     #[test]
     fn a_backup_is_named_by_the_local_date_and_time() {
         assert_eq!(local_slug([2026, 12, 31, 23, 5, 9]), "2026-12-31_23-05-09");

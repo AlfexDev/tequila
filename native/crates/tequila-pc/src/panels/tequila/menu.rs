@@ -371,6 +371,7 @@ fn text(o: &Shown, pick: Pick) -> String {
             Some(1) => "Square/X + D-Pad Down",
             Some(2) => "L3 + R3",
             Some(3) => "Steam Grip",
+            Some(4) => "Triangle/Y + D-Pad Down",
             _ => "Off",
         }.into();
     }
@@ -389,7 +390,7 @@ fn text(o: &Shown, pick: Pick) -> String {
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
         Some(i) if target == Target::Reno4(0) => ["Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"][i].into(),
         Some(i) if target == Target::Reno4(12) => ["Auto", "DCI-P3", "BT.2020"][i].into(),
-        None if target == Target::Reno4(0) => "PhotopicDRT".into(),
+        None if target == Target::Reno4(0) => "Vanilla".into(),
         None if matches!(target, Target::Reno4(_) | Target::HdrUiNits) => o.usual.clone(),
         Some(i) if target == Target::Hdr => ["Off", "HDR10", "RenoDX HDR"][i].into(),
         Some(i) if target == Target::NrStyle => ["Standard", "Natural", "Cinematic", "Style 3"].get(i).copied().unwrap_or(o.def.choices[i].text).into(),

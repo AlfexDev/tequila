@@ -40,7 +40,7 @@
 //! and a window's beginning is no multiple of 12. So the windows can begin one or two granules earlier as well ([`Space::on_twelve`]): a
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -484,8 +484,6 @@ struct Second {
     granules: u32,
     /// The first of them for some granules in a row (the first one's number and how many).
     of: HashMap<(u64, u32), u32>,
-    /// `of` in the order of the second addresses: the first of them, then the granules it is for. They do not overlap.
-    by_from: BTreeMap<u32, (u64, u32)>,
     /// All of them that show a granule.
     at: HashMap<u64, Vec<u32>>,
     /// Contiguous runs in granules, shared by aliases and permanent copies.
@@ -873,55 +871,6 @@ unsafe fn stream_copy(from: *const u8, to: *mut u8, len: usize) {
     }
 }
 
-/// Copies bytes that may lie in write-combined memory of the card. There a plain load fetches from the card every time, while a streaming
-/// load takes a whole line at once. On cached memory a streaming load is a plain one.
-///
-/// # Safety
-/// The ranges are disjoint and valid for `len` bytes, and nobody writes the source meanwhile. Nothing outside them is touched.
-pub(super) unsafe fn wc_read(from: *const u8, to: *mut u8, len: usize) {
-    let head = (from as usize).wrapping_neg() & 15;
-    // SAFETY: the caller's; the feature is there.
-    unsafe {
-        if len >= head + 16 && std::is_x86_feature_detected!("sse4.1") {
-            stream_read(from, to, len, head);
-        } else {
-            std::ptr::copy_nonoverlapping(from, to, len);
-        }
-    }
-}
-
-/// # Safety
-/// As for [`wc_read`]; `from + head` lies on 16 bytes, and `head <= len`.
-#[target_feature(enable = "sse4.1")]
-unsafe fn stream_read(from: *const u8, to: *mut u8, len: usize, head: usize) {
-    use std::arch::x86_64::{_mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
-    // SAFETY: every streaming load is of 16 aligned bytes inside the source; every store is inside the destination.
-    unsafe {
-        std::ptr::copy_nonoverlapping(from, to, head);
-        // Streaming loads are weakly ordered: none may take a line fetched before the writes that came first.
-        _mm_mfence();
-        let mut i = head;
-        while len - i >= 64 {
-            let source = from.add(i).cast();
-            let a = _mm_stream_load_si128(source);
-            let b = _mm_stream_load_si128(source.add(1));
-            let c = _mm_stream_load_si128(source.add(2));
-            let d = _mm_stream_load_si128(source.add(3));
-            let target = to.add(i).cast();
-            _mm_storeu_si128(target, a);
-            _mm_storeu_si128(target.add(1), b);
-            _mm_storeu_si128(target.add(2), c);
-            _mm_storeu_si128(target.add(3), d);
-            i += 64;
-        }
-        while len - i >= 16 {
-            _mm_storeu_si128(to.add(i).cast(), _mm_stream_load_si128(from.add(i).cast()));
-            i += 16;
-        }
-        std::ptr::copy_nonoverlapping(from.add(i), to.add(i), len - i);
-    }
-}
-
 /// One fence for all the runs of a write, including when backing a subsequent granule fails. The common case (one step, no
 /// self-copies in the middle) remembers just a range, even across fragmented heaps.
 #[derive(Default)]
@@ -1037,8 +986,6 @@ pub(crate) struct Space {
     called: Condvar,
     /// Where the stretch of second addresses begins (0: there is none).
     second_from: u64,
-    /// Not one granule of them was free at the last try, and none was given back since. Written under the backing's lock.
-    second_full: AtomicBool,
     frame: AtomicU64,
     arena: OnceLock<Arena>,
     pub(crate) counts: Counts,
@@ -1199,7 +1146,6 @@ impl Second {
             from,
             granules,
             of: HashMap::new(),
-            by_from: BTreeMap::new(),
             at: HashMap::new(),
             free: ShortRanges::new(granules),
         }
@@ -1211,10 +1157,7 @@ impl Second {
 
     fn name(&mut self, first: u64, count: u32) -> Option<u32> {
         let n = self.free.take(count)?;
-        if let Some(old) = self.of.insert((first, count), n) {
-            self.by_from.remove(&old);
-        }
-        self.by_from.insert(n, (first, count));
+        self.of.insert((first, count), n);
         for k in 0..count {
             self.at.entry(first + u64::from(k)).or_default().push(n + k);
         }
@@ -1225,14 +1168,13 @@ impl Second {
     fn forget(&mut self, granule: u64) -> u64 {
         let mut gone = 0;
         while let Some(&n) = self.at.get(&granule).and_then(|all| all.last()) {
-            let Some((&from, &(first, count))) = self.by_from.range(..=n).next_back().filter(|&(&from, &(first, count))| {
-                n < from + count && (first..first + u64::from(count)).contains(&granule)
+            let Some((&(first, count), &from)) = self.of.iter().find(|((first, count), from)| {
+                (**from..**from + count).contains(&n) && (*first..first + u64::from(*count)).contains(&granule)
             }) else {
                 self.at.remove(&granule);
                 break;
             };
             self.of.remove(&(first, count));
-            self.by_from.remove(&from);
             self.free.give(from, count);
             for (k, g) in (first..first + u64::from(count)).enumerate() {
                 if let Some(all) = self.at.get_mut(&g) {
@@ -1284,7 +1226,6 @@ impl Space {
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
-            second_full: AtomicBool::new(false),
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
             counts: Counts::default(),
@@ -2123,9 +2064,6 @@ impl Space {
                         p.second[(g % PER) as usize].store(0, Release);
                     }
                     let gone = second.forget(g);
-                    if gone != 0 {
-                        self.second_full.store(false, Release);
-                    }
                     self.counts.second.fetch_sub(gone, Relaxed);
                 }
                 self.counts.given_back.fetch_add(GRANULE, Relaxed);
@@ -2622,7 +2560,6 @@ impl Space {
         let short = second.from + u64::from(at) * GRANULE;
         if let Err(why) = self.window(short / STEP) {
             second.free.give(at, count as u32);
-            self.second_full.store(false, Release);
             return Err(why);
         }
         Ok(Near { short, count: count as u32 })
@@ -2711,20 +2648,11 @@ impl Space {
         if let Some(n) = alone.map(|a| a.load(Acquire)).filter(|&n| n != 0) {
             return Some(self.second_from + u64::from(n - 1) * GRANULE + address % GRANULE);
         }
-        // None is free, and this one has none: no need for the lock. (Its slot is read again: it may have been named before they ran out.)
-        if count == 1
-            && self.second_full.load(Acquire)
-            && self.part(first / PER).is_none_or(|p| p.second[(first % PER) as usize].load(Acquire) == 0)
-        {
-            return None;
-        }
         let mut b = self.lock();
         let b = &mut *b;
         let second = b.second.as_mut()?;
         let (from, window) = (second.from, second.from / STEP);
         let place = |n: u32| Some(from + u64::from(n) * GRANULE + address % GRANULE);
-        // Every second address of one granule is noted in its slot: the check above relies on that.
-        let alone = (count == 1).then(|| &self.part_of(first / PER).second[(first % PER) as usize]);
         let known = |n: u32| {
             if let Some(a) = alone {
                 a.store(n + 1, Release);
@@ -2735,13 +2663,7 @@ impl Space {
             return place(n);
         }
         self.window(window).ok()?;
-        let Some(n) = second.name(first, count) else {
-            // (More than one may not fit while one still would.)
-            if count == 1 {
-                self.second_full.store(true, Release);
-            }
-            return None;
-        };
+        let n = second.name(first, count)?;
         let mut runs = Vec::new();
         for (k, g) in (first..first + u64::from(count)).enumerate() {
             // (Without memory yet: it is shown here too as soon as it has some.)
@@ -2750,10 +2672,8 @@ impl Space {
             }
         }
         self.counts.second.fetch_add(u64::from(count), Relaxed);
-        if !runs.is_empty() && self.map(b, runs).is_err() {
-            // The name stays, and whoever asks next gets it.
-            known(n);
-            return None;
+        if !runs.is_empty() {
+            self.map(b, runs).ok()?;
         }
         known(n);
         place(n)
@@ -2994,14 +2914,7 @@ impl Space {
             let n = (GRANULE - at % GRANULE).min(len - done);
             let Some(from) = self.pointer(at) else { return false };
             // SAFETY: inside one granule, which has memory; the caller's for the other side.
-            unsafe {
-                // (The title's own memory shown in place lies at its own address, and is cached.)
-                if from as u64 == at {
-                    std::ptr::copy_nonoverlapping(from, to.add(done as usize), n as usize);
-                } else {
-                    wc_read(from, to.add(done as usize), n as usize);
-                }
-            }
+            unsafe { std::ptr::copy_nonoverlapping(from, to.add(done as usize), n as usize) };
             done += n;
         }
         true
@@ -3232,56 +3145,6 @@ mod tests {
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
     fn bytes_of(n: usize, len: u32) -> Vec<u8> {
         (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(n as u32 * 0x9e37) >> 3) as u8 ^ n as u8).collect()
-    }
-
-    #[test]
-    fn streaming_read_matches_a_plain_copy_and_leaves_the_guards_alone() {
-        let tile = GRANULE as usize;
-        let sizes = [
-            0, 1, 2, 7, 15, 16, 17, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097,
-            tile - 1, tile, tile + 1, 3 * tile + 89,
-        ];
-        let src: Vec<u8> = (0..5 * tile).map(|i| (i.wrapping_mul(37) ^ (i >> 7) ^ (i >> 16)) as u8).collect();
-        let mut got = vec![0u8; 4 * tile];
-        let mut want = vec![0u8; 4 * tile];
-        // The first place in the source that lies on a granule.
-        let seam = tile + ((src.as_ptr() as usize).wrapping_neg() & (tile - 1));
-        for &n in &sizes {
-            // At a granule's beginning, on every alignment; before it, across it and ending on it.
-            let befores = (0..=65).chain([n / 2, n.saturating_sub(1), n, n + 1]).map(|b| b.min(tile));
-            for (which, before) in befores.enumerate() {
-                for after in [0, 1, 15] {
-                    let from = seam - before + after;
-                    let to = 16 + (which + after) % 16;
-                    let past = to + n + 64;
-                    got[..past].fill(0xa5);
-                    want[..past].fill(0xa5);
-                    want[to..to + n].copy_from_slice(&src[from..from + n]);
-                    // SAFETY: both ranges lie in their vectors.
-                    unsafe { wc_read(src[from..from + n].as_ptr(), got[to..to + n].as_mut_ptr(), n) };
-                    assert!(got[..past] == want[..past], "{n} bytes from {from} to {to}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn reads_of_card_memory_match_across_granules() {
-        let Some(gpu) = Gpu::get() else { return };
-        let space = Space::new(&gpu.device).unwrap();
-        let base = 7u64 << 30;
-        let len = 4 * GRANULE;
-        space.hold(base, len).expect("held");
-        let src = bytes_of(1, len as u32);
-        // SAFETY: held memory of our own, which nobody else writes.
-        unsafe { space.write(base, src.as_ptr(), len) }.expect("written");
-        for (offset, n) in [(0, len), (1, 15), (3, 16), (7, 33), (GRANULE - 5, 10), (GRANULE - 16, 32), (GRANULE - 1, 2 * GRANULE + 3)] {
-            let mut got = vec![0xa5u8; n as usize + 2];
-            // SAFETY: inside what was written, with room for it.
-            assert!(unsafe { space.read(base + offset, got[1..].as_mut_ptr(), n) });
-            assert!(got[1..=n as usize] == src[offset as usize..(offset + n) as usize], "{n} bytes at {offset}");
-            assert_eq!((got[0], got[n as usize + 1]), (0xa5, 0xa5));
-        }
     }
 
     #[test]
@@ -5245,98 +5108,6 @@ mod tests {
         assert_eq!(s.free.take(1), Some(4));
         assert_eq!(s.free.take(1), None);
         assert_eq!(s.of[&(9, 1)], 0);
-    }
-
-    #[test]
-    fn the_ordered_index_forgets_what_a_look_at_every_name_forgets() {
-        // The former search: over all names, for the one that has this second address and this granule.
-        fn scan(s: &mut Second, granule: u64) -> u64 {
-            let mut gone = 0;
-            while let Some(&n) = s.at.get(&granule).and_then(|all| all.last()) {
-                let Some((&(first, count), &from)) = s.of.iter().find(|((first, count), from)| {
-                    (**from..**from + count).contains(&n) && (*first..first + u64::from(*count)).contains(&granule)
-                }) else {
-                    s.at.remove(&granule);
-                    break;
-                };
-                s.of.remove(&(first, count));
-                s.free.give(from, count);
-                for (k, g) in (first..first + u64::from(count)).enumerate() {
-                    if let Some(all) = s.at.get_mut(&g) {
-                        all.retain(|&m| m != from + k as u32);
-                        if all.is_empty() {
-                            s.at.remove(&g);
-                        }
-                    }
-                }
-                gone += u64::from(count);
-            }
-            gone
-        }
-        let mut random = 0x9e37_79b9_7f4a_7c15u64;
-        let mut below = |n: u64| {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random % n
-        };
-        let (mut new, mut old) = (Second::new(0, 96), Second::new(0, 96));
-        let mut kept = Vec::new();
-        for _ in 0..20_000 {
-            match below(8) {
-                0..4 => {
-                    let (first, count) = (below(40), 1 + below(5) as u32);
-                    if !new.of.contains_key(&(first, count)) {
-                        assert_eq!(new.name(first, count), old.name(first, count));
-                    }
-                }
-                4..6 => {
-                    let g = below(48);
-                    assert_eq!(new.forget(g), scan(&mut old, g));
-                }
-                6 => {
-                    let count = 1 + below(4);
-                    let at = new.permanent(count);
-                    assert_eq!(at, old.permanent(count));
-                    kept.extend(at.map(|at| (at, count as u32)));
-                }
-                _ if !kept.is_empty() => {
-                    let (at, count) = kept.swap_remove(below(kept.len() as u64) as usize);
-                    new.free.give(at, count);
-                    old.free.give(at, count);
-                }
-                _ => {}
-            }
-            assert_eq!((&new.of, &new.at), (&old.of, &old.at));
-            assert_eq!((new.free.tail, &new.free.by_size), (old.free.tail, &old.free.by_size));
-            let ordered: BTreeMap<u32, (u64, u32)> = new.of.iter().map(|(&key, &from)| (from, key)).collect();
-            assert_eq!(new.by_from, ordered);
-        }
-    }
-
-    #[test]
-    fn with_no_low_address_free_a_granule_without_one_is_refused_without_the_lock() {
-        let Some(gpu) = Gpu::get() else { return };
-        let space = Space::new(&gpu.device).expect("the space");
-        let gib = 1u64 << 30;
-        let (named, other, unused) = (5 * gib, 5 * gib + GRANULE, 90 * gib);
-        let short = space.short(named, 256).expect("a short address");
-        while space.lock().second.as_mut().unwrap().permanent(1).is_some() {}
-        assert_eq!(space.short(other, 256), None);
-        assert!(space.second_full.load(Relaxed));
-        {
-            let _held = space.lock();
-            assert_eq!(space.short(other, 256), None);
-            assert_eq!(space.short(unused, 256), None);
-            assert_eq!(space.short(named, 256), Some(short));
-        }
-        assert_eq!(space.counts.no_second.load(Relaxed), 3);
-        // What is given back can be had again.
-        space.hold(named, 256).expect("held");
-        space.let_go(named, 256);
-        (0..FRAMES + 1).for_each(|_| space.frame());
-        assert!(!space.second_full.load(Relaxed));
-        assert_eq!(space.short(other, 256), Some(short));
     }
 
     #[test]

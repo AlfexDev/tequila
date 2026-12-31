@@ -354,11 +354,7 @@ impl Programs {
             return Some(made);
         }
         match made.failed() {
-            Some(why) => {
-                if made.first_report() {
-                    self.say(why);
-                }
-            }
+            Some(why) => self.say(why),
             // (It may have gone because nobody wanted it for long.)
             None => self.pipelines.request_again(made, of, false),
         }
@@ -368,9 +364,7 @@ impl Programs {
     /// The pipeline of a draw with the title's own programs where the usual ones are ours, if it is there now ([`super::recorder::prove`]).
     pub(super) fn titles(&self, p: &Program) -> Option<Arc<Made>> {
         let made = self.pipelines.get(&Pipeline { form: super::pack::TITLES, ..p.of.clone() }, false);
-        if let Some(why) = made.failed()
-            && made.first_report()
-        {
+        if let Some(why) = made.failed() {
             self.say(why);
         }
         self.pipelines.want(&made).then_some(made)
@@ -644,9 +638,7 @@ impl Programs {
         }
         if let Some(why) = made.failed() {
             self.counts.without.fetch_add(1, Relaxed);
-            if made.first_report() {
-                self.say(why);
-            }
+            self.say(why);
             return None;
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)

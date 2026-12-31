@@ -171,6 +171,9 @@ pub struct LaunchOptions {
     /// Cars and pedestrians enter ray-traced reflections from farther away (`LARP_RT_FAR_OBJECTS`). Opt-in, native only.
     #[serde(default)]
     pub rt_far_objects: bool,
+    /// The native version draws and loads as far and as fine as the game itself does, not more (`CONSOLE_DETAIL` in process.rs). Off by default, native only.
+    #[serde(default)]
+    pub console_detail: bool,
     /// The dynamic weather fix (`LARP_WEATHER_FIX`), on by default from 0.4.4.
     pub weather_fix: bool,
     /// Opt-in sharp sun (CSM) and nighttime local shadows (`LARP_SHADOW_FIX=1`, Peacerabbit).
@@ -369,6 +372,7 @@ impl Default for LaunchOptions {
             steady_light: false,
             steady_light_reviewed: true,
             rt_far_objects: false,
+            console_detail: false,
             weather_fix: true,
             sharp_shadows: false,
             weather_fix_reviewed: true,
@@ -768,13 +772,16 @@ impl Config {
             launch.fog_filter = defaults.fog_filter;
         }
         if !dlss_int8_supported(&launch.dlss_int8) {
-            launch.dlss_int8 = defaults.dlss_int8;
+            launch.dlss_int8 = defaults.dlss_int8.clone();
         }
         if !fg_engine_supported(&launch.dlss_int8_fg_engine) {
             launch.dlss_int8_fg_engine = defaults.dlss_int8_fg_engine;
         }
         if !crate::optiscaler_xefg::valid_multiplier(launch.optiscaler_xefg_multiplier) {
             launch.optiscaler_xefg_multiplier = defaults.optiscaler_xefg_multiplier;
+        }
+        if launch.optiscaler_xefg && launch.dlss_int8 != "off" {
+            launch.dlss_int8 = defaults.dlss_int8;
         }
         if !prepare_mode_supported(&launch.prepare_mode) {
             launch.prepare_mode = defaults.prepare_mode;
@@ -832,6 +839,10 @@ impl Config {
         ensure!(
             crate::optiscaler_xefg::valid_multiplier(options.optiscaler_xefg_multiplier),
             "Choose an OptiScaler XeFG multiplier between 2x and 6x"
+        );
+        ensure!(
+            !(options.optiscaler_xefg && options.dlss_int8 != "off"),
+            "OptiScaler + dlssg-to-xefg MFG cannot be used together with DLSS INT8 Acceleration"
         );
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -1522,6 +1533,16 @@ mod tests {
     }
 
     #[test]
+    fn console_detail_is_off_in_older_files_and_kept_once_chosen() {
+        let mut old: Config = serde_json::from_str(r#"{"launch":{"rtFarObjects":true}}"#).unwrap();
+        assert!(!old.launch.console_detail && !Config::default().launch.console_detail);
+        old.launch.console_detail = true;
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(saved.contains(r#""consoleDetail":true"#));
+        assert!(serde_json::from_str::<Config>(&saved).unwrap().launch.console_detail);
+    }
+
+    #[test]
     fn cpu_profile_defaults_to_custom_and_rejects_unknown_ids() {
         // A 0.4.0 file has no cpuProfile: it stays on the manual settings.
         let mut cfg: Config =
@@ -1650,6 +1671,21 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn optiscaler_xefg_and_dlss_int8_are_mutually_exclusive() {
+        let mut config = Config::default();
+        config.launch.optiscaler_xefg = true;
+        config.launch.dlss_int8 = "auto-precision".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "OptiScaler + dlssg-to-xefg MFG cannot be used together with DLSS INT8 Acceleration"
+        );
+        assert!(config.repair_values());
+        assert!(config.launch.optiscaler_xefg);
+        assert_eq!(config.launch.dlss_int8, "off");
+        config.validate().unwrap();
     }
 
     #[test]
@@ -2031,11 +2067,11 @@ mod tests {
     fn dev_updates_reset_to_opt_in_once_and_keep_a_later_opt_in() {
         let dir = tempfile::tempdir().unwrap();
         // The old default, as every launcher saved it.
-        fs::write(dir.path().join("launcher-config.json"), r#"{"launch":{"allowDevUpdates":true}}"#).unwrap();
+        std::fs::write(dir.path().join("launcher-config.json"), r#"{"launch":{"allowDevUpdates":true}}"#).unwrap();
         let mut config = Config::load(dir.path()).unwrap();
         assert!(!config.launch.allow_dev_updates && config.launch.dev_updates_reviewed);
         // Saved at once, for the updater reads the file.
-        let saved = Config::parse_saved(&fs::read(dir.path().join("launcher-config.json")).unwrap()).unwrap();
+        let saved = Config::parse_saved(&std::fs::read(dir.path().join("launcher-config.json")).unwrap()).unwrap();
         assert!(!saved.launch.allow_dev_updates && saved.launch.dev_updates_reviewed);
         // Turned on by the player: it stays, start after start.
         config.launch.allow_dev_updates = true;

@@ -418,7 +418,15 @@ fn check_sources(
     }
     match fetch(DEV) {
         Ok(dev) if dev.update_available => Ok(dev),
-        Ok(_) => main,
+        Ok(dev) => match main {
+            Ok(m)
+                if is_newer(&m.latest_version, &dev.latest_version)
+                    && !dev.notes.trim().is_empty() =>
+            {
+                Ok(dev)
+            }
+            other => other,
+        },
         Err(error) => {
             eprintln!("updater: {} could not be checked: {error:#}", DEV.repo);
             main
@@ -1739,6 +1747,28 @@ mod tests {
             let (info, _) = offered(current, true, "v0.8.1", dev);
             assert!(!info.update_available && info.source == MAIN.name, "{current}");
         }
+    }
+
+    #[test]
+    fn prerelease_notes_from_dev_are_shown_when_already_on_rc() {
+        let info = check_sources(true, |source| {
+            let mut rel = if source == MAIN {
+                release(source, "v1.0.1")
+            } else {
+                release(source, "v1.1.0-rc1")
+            };
+            rel["body"] = if source == MAIN {
+                "Stable 1.0.1 notes".into()
+            } else {
+                "RC1 changelog notes".into()
+            };
+            Ok(release_info(source, serde_json::from_value(rel)?, "1.1.0-rc1"))
+        })
+        .unwrap();
+        assert!(!info.update_available);
+        assert_eq!(info.latest_version, "1.1.0-rc1");
+        assert_eq!(info.notes, "RC1 changelog notes");
+        assert_eq!(info.source, DEV.name);
     }
 
     #[test]

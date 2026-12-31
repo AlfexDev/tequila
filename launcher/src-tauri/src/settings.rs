@@ -429,7 +429,13 @@ fn native_display_and_system() -> [FileSetting; 25] {
         c("auto", 0.0), c("1", 1.0), c("2", 2.0), c("4", 4.0), c("6", 6.0),
         c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0),
     ];
-    const PAD_FP: &[Choice] = &[c("off", 0.0), c("square_dpad_down", 1.0), c("stick_clicks", 2.0), c("steam_grip", 3.0)];
+    const PAD_FP: &[Choice] = &[
+        c("off", 0.0),
+        c("square_dpad_down", 1.0),
+        c("stick_clicks", 2.0),
+        c("steam_grip", 3.0),
+        c("triangle_dpad_down", 4.0),
+    ];
     [
         native(
             "aspect_ratio",

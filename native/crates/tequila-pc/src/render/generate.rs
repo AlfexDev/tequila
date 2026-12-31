@@ -158,6 +158,11 @@ pub(super) fn unlocked() -> bool {
     count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), super::streamline::most(BY_ITSELF.load(Relaxed)))
 }
 
+/// How many pictures to a frame the driver offers for the card by itself.
+pub(super) fn by_itself() -> u32 {
+    BY_ITSELF.load(Relaxed)
+}
+
 /// DLSS's pictures are asked for, and the player's library makes them with Intel's XeSS instead.
 pub(super) fn by_xemfg() -> bool {
     let (count, who) = asked();
@@ -454,7 +459,48 @@ pub(super) struct Inputs {
     pub(super) consumed: super::warp::ConsumedInput,
 }
 
-static COPIES: Mutex<Option<Arc<Copies>>> = Mutex::new(None);
+/// Rotating `(depth, vectors)` copy slots, matching `streamline.rs`'s `KEPT = 4`
+/// so in-flight frames never overwrite depth or motion vectors while frame generation
+/// reads an earlier frame's tagged resources.
+const COPIES_RING: usize = 4;
+
+struct Ring<const N: usize, T> {
+    slots: [Option<T>; N],
+    next: usize,
+}
+
+impl<const N: usize, T: Clone> Ring<N, T> {
+    const fn new() -> Self {
+        Self { slots: [const { None }; N], next: 0 }
+    }
+
+    fn take_slot<K: PartialEq>(&mut self, of: &K, key: impl Fn(&T) -> &K) -> (usize, Option<T>, Vec<T>) {
+        let idx = self.next % N;
+        self.next = self.next.wrapping_add(1);
+        let prev = self.slots[idx].take();
+        if let Some(item) = prev.as_ref().filter(|item| key(item) == of) {
+            return (idx, Some(item.clone()), Vec::new());
+        }
+        // Only retire already-filled slots when the shape/format changes, never during cold fill.
+        let mut retired = Vec::new();
+        if prev.as_ref().is_some_and(|item| key(item) != of)
+            || self.slots.iter().any(|s| s.as_ref().is_some_and(|item| key(item) != of))
+        {
+            retired.extend(prev);
+            for s in &mut self.slots {
+                retired.extend(s.take());
+            }
+        }
+        (idx, None, retired)
+    }
+
+    fn drain(&mut self) -> Vec<T> {
+        self.next = 0;
+        self.slots.iter_mut().filter_map(Option::take).collect()
+    }
+}
+
+static COPIES: Mutex<Ring<COPIES_RING, Arc<Copies>>> = Mutex::new(Ring::new());
 /// Copies nobody makes any more, which lists on their way may still use.
 static LEFT: Mutex<Vec<(Instant, Arc<Copies>)>> = Mutex::new(Vec::new());
 
@@ -531,13 +577,23 @@ pub(super) fn plain([width, height]: [u32; 2], format: DXGI_FORMAT, flags: D3D12
 
 fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Arc<Copies>, String> {
     let of = Copies::are(depth, vectors)?;
-    let mut now = held(&COPIES);
-    if let Some(copies) = now.as_ref().filter(|c| c.of == of) {
-        return Ok(copies.clone());
+    let (idx, existing, retired) = held(&COPIES).take_slot(&of, |c| &c.of);
+    if !retired.is_empty() {
+        let now = Instant::now();
+        held(&LEFT).extend(retired.into_iter().map(|old| (now, old)));
+    }
+    if let Some(copies) = existing {
+        held(&COPIES).slots[idx] = Some(copies.clone());
+        return Ok(copies);
     }
     let made = Arc::new(Copies::new(device, of)?);
-    tracing::info!("copies of a frame's depth and movement: {of:?}");
-    held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
+    if idx == 0 {
+        tracing::info!("copies of a frame's depth and movement ({COPIES_RING}-slot ring): {of:?}");
+    }
+    let replaced = held(&COPIES).slots[idx].replace(made.clone());
+    if let Some(old) = replaced {
+        held(&LEFT).push((Instant::now(), old));
+    }
     Ok(made)
 }
 
@@ -716,8 +772,11 @@ pub(super) fn let_go() {
 
 /// Nobody wants the copies; who still does has them made anew.
 pub(super) fn copies_go() {
-    let last = held(&COPIES).take();
-    held(&LEFT).extend(last.map(|old| (Instant::now(), old)));
+    let retired = held(&COPIES).drain();
+    if !retired.is_empty() {
+        let now = Instant::now();
+        held(&LEFT).extend(retired.into_iter().map(|old| (now, old)));
+    }
 }
 
 // ---- When each is shown --------------------------------------------------------------------------------------------------------------------
@@ -758,16 +817,6 @@ impl Usual {
         }
         false
     }
-}
-
-/// The distance between a frame's pictures where the card had the first one too late for the usual steps: `others` follow it, `took` after the
-/// present, `delay` what it takes counting how long it took lately. They share what is left of the frame, and stay apart from each other as long
-/// as any of it is left: two due at once would leave one out.
-fn closer(every: Duration, others: u32, took: Duration, delay: Duration) -> Duration {
-    let others = others.max(1);
-    let spare = (every / (others + 1) / 4).min(Duration::from_millis(1));
-    let least = (every.saturating_sub(took) / (others + 1)).min(spare);
-    (every.saturating_sub(spare + delay) / others).max(least)
 }
 
 /// The pictures of a frame that wait for their time. The first generated one is shown a step after the last picture before it, or at once if that is
@@ -845,9 +894,8 @@ impl Pace {
     /// The card has come to `done`: as soon as the first is made, the others are put off by so long. False: it has to be asked again.
     ///
     /// The engine's own has to be out before its next frame, which leaves a step for that. A card that takes longer (at 4x a quarter of a frame is
-    /// enough) gets the others closer together, in what is left of the frame ([`closer`]). Handed over at their old times they would all have waited
-    /// behind the first and come at once with it: 3x and 4x that look like 2x. The distance of a late group goes by how late the card was lately
-    /// too, so that it does not widen again with each frame that is a little less late.
+    /// enough) gets the others closer together, in what is left of the frame. Handed over at their old times they would all have waited behind the
+    /// first and come at once with it: 3x and 4x that look like 2x.
     pub(super) fn begins(&mut self, done: u64, now: Instant) -> bool {
         let Some((n, since)) = self.first else { return true };
         // (The engine's own stays ahead of its next frame, unless that waits its turn.)
@@ -865,8 +913,8 @@ impl Pace {
         if took <= most {
             self.waiting.iter_mut().for_each(|(at, _)| *at += took);
         } else {
-            let apart = closer(self.every, others, took, took.max(self.late));
-            self.waiting.iter_mut().zip(1..).for_each(|((at, _), k)| *at = now + apart * k);
+            let closer = self.every.saturating_sub(spare + took) / others.max(1);
+            self.waiting.iter_mut().zip(1..).for_each(|((at, _), k)| *at = now + closer * k);
         }
         self.late = (self.late * 3 + took.min(last)) / 4;
         self.first = None;
@@ -899,48 +947,3 @@ impl Pace {
 #[cfg(test)]
 #[path = "generate_tests.rs"]
 pub(super) mod tests;
-
-#[cfg(test)]
-mod group_tests {
-    use super::*;
-
-    const MS: Duration = Duration::from_millis(1);
-
-    fn pace(late: Duration, patient: bool) -> (Pace, Instant) {
-        let now = Instant::now();
-        let mut pace = Pace { every: 28 * MS, late, patient, ..Pace::default() };
-        pace.plan(now, 3, 1);
-        (pace, now)
-    }
-
-    fn after(pace: &Pace, from: Instant) -> Vec<Duration> {
-        pace.waiting.iter().map(|&(at, _)| at - from).collect()
-    }
-
-    #[test]
-    fn a_late_group_is_evenly_apart_and_inside_its_frame() {
-        assert_eq!(closer(28 * MS, 3, 12 * MS, 12 * MS), 5 * MS);
-        assert_eq!(closer(28 * MS, 3, 12 * MS, 18 * MS), 3 * MS);
-        // Almost nothing is left: still apart, and before the next frame.
-        let apart = closer(28 * MS, 3, 27 * MS, 27 * MS);
-        assert!(!apart.is_zero() && 27 * MS + apart * 3 < 28 * MS, "{apart:?}");
-        assert_eq!(closer(28 * MS, 3, 30 * MS, 30 * MS), Duration::ZERO);
-    }
-
-    #[test]
-    fn the_distance_goes_by_how_late_the_card_was_lately() {
-        let (mut pace, now) = pace(18 * MS, false);
-        assert!(pace.begins(1, now + 12 * MS));
-        assert_eq!(after(&pace, now + 12 * MS), [3 * MS, 6 * MS, 9 * MS]);
-        assert_eq!(pace.late, 16 * MS + MS / 2);
-    }
-
-    #[test]
-    fn a_card_on_time_or_a_picture_that_may_wait_keeps_the_steps() {
-        for (late, patient, took) in [(Duration::ZERO, false, 2), (18 * MS, false, 2), (18 * MS, true, 12), (Duration::ZERO, true, 26)] {
-            let (mut pace, now) = pace(late, patient);
-            assert!(pace.begins(1, now + took * MS));
-            assert_eq!(after(&pace, now + took * MS), [7 * MS, 14 * MS, 21 * MS], "{late:?} {patient} {took}");
-        }
-    }
-}

@@ -380,6 +380,11 @@ pub(super) fn usual() -> Duration {
     SHOWN.usual()
 }
 
+/// How long the last presented frame took (zero before two frames have been shown).
+pub(super) fn last() -> Duration {
+    SHOWN.back().next().map_or(Duration::ZERO, |us| Duration::from_micros(u64::from(us)))
+}
+
 /// It shows another one.
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);

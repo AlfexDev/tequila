@@ -8,12 +8,11 @@
 //! A small one that nobody has any more is kept for a moment, for the next of the same shape to take over ([`Shelf`]).
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -88,24 +87,15 @@ const UPLOADS_A_FRAME: usize = 2 * UPLOADS_PER_LIST;
 /// frames let less go: it keeps its rows in the buffers of [`CHUNKS`], and when those are full neither the threads that read the game's files nor those
 /// that bring what a frame waits for get on. So nothing waits for that longer than this, however long frames take ([`Pace::relieve`]).
 const HELD_MOST: Duration = Duration::from_millis(100);
-/// What has waited for [`HELD_MOST`] with nobody waiting for room gets so many times a frame's time and count for new textures, and at least so much
-/// time. (Eight, and not fewer: with `LARP_PC_TURN_SMOOTH=1` a turn of the camera leaves nearly seven frames' counts to catch up at once.)
-const RELIEF_TIMES: u32 = 8;
-const RELIEF_AT_LEAST: Duration = Duration::from_millis(32);
-/// A heap or a placed texture that takes longer than this to create has a line of its own in the debug log.
-const SLOW_CREATE: Duration = Duration::from_millis(8);
-/// The next heap of the files' large textures is made ahead when the open ones have less than this part of one free, and the card has this much to spare.
-const AHEAD_FREE_PART: u64 = 4;
-const AHEAD_HEADROOM: u64 = 1 << 30;
-/// Who waits for room for rows is told when the worker gives some back. It also looks by itself, for what is given back elsewhere.
-const ROOM_LOOK: Duration = Duration::from_millis(2);
 /// Bytes of rows the card gets in one frame for textures that are shown already and become finer: what Classic lets go (`PACE_BUDGET_MB` in
 /// `larp_gpu::mips`). However many of them the engine asks for in a frame (`max_tex_upgrades_per_frame`), they do not all come in one.
 const FINER_A_FRAME: u64 = 48 << 20;
 /// Milliseconds of brand-new streamed texture creation (`CreatePlacedResource2`) the card gets in one frame once in-world.
-/// Prevents looking-back / camera-flip hitches (e.g. 600–800 new textures = 45 ms in a single frame) while leaving initial
-/// loading screens unlimited. Set `LARP_PC_FILE_NEW_MS=0` or `off` to restore unlimited behavior.
+/// Scales adaptively to `max(4 ms, 12% of last frame)` on slower frames. Set `LARP_PC_FILE_NEW_MS=0` or `off` to restore
+/// unlimited behavior.
 const NEW_A_FRAME_MS: u64 = 4;
+/// Pending queue length above which `texture_distance` clamps back to `1.0` while in-world without dropping queued jobs.
+const OVERFLOW_PENDING: usize = 1_000;
 /// The least and the most MiB either of the two byte budgets can be set to.
 const BUDGET_MIB: (u64, u64) = (4, 256);
 /// When none begins for so long, as while the game loads, the next frame is taken to have begun.
@@ -208,6 +198,12 @@ fn parse_budget(name: &str, value: Option<&str>, usual: u64) -> u64 {
 /// as `scaled` (what [`super::pressure`] makes of it now) lets it.
 fn unscaled(asked: u64, usual: u64, scaled: u64) -> u64 {
     asked.min(usual).max(scaled)
+}
+
+/// Adaptive per-frame creation budget: `max(base, 12% of last_frame)` with `last_frame` capped at [`FRAME_MOST`].
+fn adaptive_base(base: Duration, last_frame: Duration) -> Duration {
+    let scaled = Duration::from_secs_f64(last_frame.min(FRAME_MOST).as_secs_f64() * 0.12);
+    base.max(scaled)
 }
 
 /// Parses `LARP_PC_FILE_NEW_MS`: unset/empty uses [`NEW_A_FRAME_MS`], `0`/`off`/`false`/`no` disables pacing.
@@ -387,56 +383,6 @@ fn heap_retention(pressure: Pressure, headroom: u64, enabled: bool) -> Duration 
         (true, Pressure::Small) => Duration::from_secs(1),
         (true, Pressure::Normal) if headroom != u64::MAX && headroom >= 2 << 30 => KEPT_PLENTY,
         _ => KEPT,
-    }
-}
-
-/// Whether the worker makes the next heap now. `open_free`: what is free in the open heaps on the card, the empty ones included.
-fn heap_wanted(pressure: Pressure, short: bool, headroom: u64, open_free: u64, nominal: u64) -> bool {
-    pressure == Pressure::Normal && !short && headroom != u64::MAX && headroom >= AHEAD_HEADROOM && open_free < nominal / AHEAD_FREE_PART
-}
-
-/// Which kind of thread creates something: one that begins frames, the files' worker, or any other.
-const OTHER_THREAD: u8 = 0;
-const FRAME_THREAD: u8 = 1;
-const WORKER_THREAD: u8 = 2;
-
-thread_local! {
-    static THREAD_KIND: Cell<u8> = const { Cell::new(OTHER_THREAD) };
-}
-
-/// How long one kind of creation took, and who made the slow ones ([`SLOW_CREATE`]).
-#[derive(Default)]
-struct Creations {
-    calls: AtomicU64,
-    micros: AtomicU64,
-    longest: AtomicU64,
-    /// By [`THREAD_KIND`].
-    slow: [AtomicU32; 3],
-}
-
-impl Creations {
-    fn note(&self, what: &str, took: Duration) {
-        let micros = took.as_micros() as u64;
-        self.calls.fetch_add(1, Relaxed);
-        self.micros.fetch_add(micros, Relaxed);
-        self.longest.fetch_max(micros, Relaxed);
-        if took > SLOW_CREATE {
-            let kind = THREAD_KIND.get();
-            self.slow[usize::from(kind)].fetch_add(1, Relaxed);
-            let thread = ["another thread", "a frame's thread", "the files' worker"][usize::from(kind)];
-            tracing::debug!("PC renderer: {what} took {:.1} ms on {thread}", micros as f64 / 1000.0);
-        }
-    }
-
-    fn line(&self) -> String {
-        let [other, frame, worker] = self.slow.each_ref().map(|n| n.load(Relaxed));
-        format!(
-            "{} in {:.1} ms (longest {:.1}; over {} ms: {worker} on the worker, {frame} on a frame's thread, {other} elsewhere)",
-            self.calls.load(Relaxed),
-            self.micros.load(Relaxed) as f64 / 1000.0,
-            self.longest.load(Relaxed) as f64 / 1000.0,
-            SLOW_CREATE.as_millis(),
-        )
     }
 }
 
@@ -927,9 +873,7 @@ impl Tex {
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
-        let began = Instant::now();
         let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
-        self.card.counts.placed_creations.note("CreatePlacedResource2", began.elapsed());
         match (created, made) {
             (Ok(()), Some(resource)) => Ok(Some(Made { card: self.card.clone(), resource, place, shape })),
             (created, _) => {
@@ -1104,11 +1048,6 @@ pub(super) struct Counts {
     /// Textures that are one nobody had any more ([`Shelf`]).
     again: AtomicU64,
     bursts: AtomicU64,
-    /// `CreateHeap` and `CreatePlacedResource2`, apart.
-    heap_creations: Creations,
-    placed_creations: Creations,
-    /// Heaps the worker made before anything needed them.
-    heaps_ahead: AtomicU64,
 }
 
 /// See the module.
@@ -1175,10 +1114,6 @@ pub(super) struct Card {
     budget_bytes: AtomicU64,
     headroom: AtomicU64,
     room: Mutex<Room>,
-    /// Rows were given back ([`Card::rows_freed`]).
-    freed: Condvar,
-    /// Something was placed in a heap of large textures since the worker last thought of the next one.
-    filling: AtomicBool,
     /// How many threads wait for room to lay rows out.
     starved: AtomicU32,
     /// Whoever makes another buffer for rows. (Never kept while waiting for the card: the worker may wait for it.)
@@ -1248,8 +1183,6 @@ impl Card {
                 budget_bytes: AtomicU64::new(0),
                 headroom: AtomicU64::new(u64::MAX),
                 room: Mutex::default(),
-                freed: Condvar::new(),
-                filling: AtomicBool::new(false),
                 starved: AtomicU32::new(0),
                 widen: Mutex::default(),
                 pending: Mutex::default(),
@@ -1337,7 +1270,6 @@ impl Card {
                         let (heap, heap_bytes) = (h.heap.clone(), h.bytes);
                         let place = Place { kind, heap: n, at, bytes };
                         heaps.note(place, heap_bytes, beside, HeapAction::Reuse, only_free, since.is_some());
-                        self.placed_large(kind, only_free, since);
                         return Ok(Some((heap, place)));
                     }
                 }
@@ -1355,7 +1287,17 @@ impl Card {
             drop(heaps);
             growing = Some(lock(&self.grow));
         };
-        let make = |properties: D3D12_HEAP_PROPERTIES| self.create_heap(size, properties);
+        let make = |properties: D3D12_HEAP_PROPERTIES| {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: size,
+                Properties: properties,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                ..Default::default()
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: a plain creation.
+            unsafe { self.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+        };
         let ordinary = (full && limit::ordinary_has(size)).then(|| make(limit::ordinary()).ok().flatten()).flatten();
         let beside = ordinary.is_some();
         let heap = match ordinary {
@@ -1403,86 +1345,7 @@ impl Card {
         }
         let place = Place { kind, heap: n, at, bytes };
         heaps.note(place, size, beside, HeapAction::Create, only_free, since.is_some());
-        self.placed_large(kind, only_free, since);
         Ok(Some((heap, place)))
-    }
-
-    fn create_heap(&self, size: u64, properties: D3D12_HEAP_PROPERTIES) -> windows::core::Result<Option<ID3D12Heap>> {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size,
-            Properties: properties,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-            ..Default::default()
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        let began = Instant::now();
-        // SAFETY: a plain creation.
-        let created = unsafe { self.device.CreateHeap(&desc, &mut heap) };
-        self.counts.heap_creations.note("CreateHeap", began.elapsed());
-        created.map(|()| heap)
-    }
-
-    fn placed_large(&self, kind: usize, only_free: bool, since: Option<Instant>) {
-        if kind == 1 && !only_free && since.is_none() {
-            self.filling.store(true, Relaxed);
-        }
-    }
-
-    /// Makes the next heap of large textures before the open ones are full, so that nobody has to wait for it. Only while textures are being placed, so
-    /// that one which expires unused is not made again, and only with memory to spare ([`heap_wanted`]). It stays as long as any empty heap.
-    fn grow_ahead(&self) {
-        if !self.filling.swap(false, Relaxed) || !self.options.stream || self.moving().is_some() {
-            return;
-        }
-        let size = self.heap_size(1);
-        let wanted = || {
-            let open_free: u64 = lock(&self.heaps).all[1].iter().flatten().filter(|h| !h.beside && h.closing.is_none()).map(|h| h.bytes - h.used).sum();
-            self.left.load(Relaxed) >= size as i64
-                && heap_wanted(limit::pressure(), self.short.load(Relaxed), self.headroom.load(Relaxed), open_free, size)
-        };
-        if !wanted() {
-            return;
-        }
-        // Whoever makes a heap already brings what is missing.
-        let Ok(_growing) = self.grow.try_lock() else { return };
-        if !wanted() {
-            return;
-        }
-        // (A refusal is left at that: nothing is put away for a heap nobody needs yet.)
-        let Ok(Some(heap)) = self.create_heap(size, D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }) else { return };
-        self.left.fetch_sub(size as i64, Relaxed);
-        let now = Instant::now();
-        let new = Some(Heap {
-            heap, bytes: size, used: 0, stretches: Stretches::of(size), of: BTreeMap::new(),
-            empty: Some(now), closing: None, rests: None, beside: false, born: now,
-        });
-        let mut heaps = lock(&self.heaps);
-        let n = match heaps.all[1].iter().position(Option::is_none) {
-            Some(n) => {
-                heaps.all[1][n] = new;
-                n
-            }
-            None => {
-                heaps.all[1].push(new);
-                heaps.all[1].len() - 1
-            }
-        };
-        if self.options.heap_search {
-            heaps.available(1, n);
-        }
-        if self.options.pace && heaps.grew(1, now) {
-            self.counts.rebounds.fetch_add(1, Relaxed);
-        }
-        self.counts.heaps_ahead.fetch_add(1, Relaxed);
-    }
-
-    /// Rows may have been given back: whoever waits for room looks again.
-    fn rows_freed(&self) {
-        if self.starved.load(Relaxed) > 0 {
-            // (Under the lock, or it could fall between a waiter's look and its sleep.)
-            drop(lock(&self.room));
-            self.freed.notify_all();
-        }
     }
 
     fn empties(&self) {
@@ -1908,7 +1771,7 @@ impl Card {
         let mut waited = None;
         let mut widening = None;
         loop {
-            let room = {
+            {
                 let mut room = lock(&self.room);
                 room.used = Some(Instant::now());
                 if let Some((chunk, taken)) = &mut room.now {
@@ -1952,17 +1815,13 @@ impl Card {
                     room.now = Some((c.clone(), bytes));
                     return Ok((c, 0));
                 }
-                room
-            };
+            }
             widening = None;
             if waited.is_none() {
                 self.counts.waits.fetch_add(1, Relaxed);
-                drop(room);
-                // Look once more: from here on whoever gives rows back says so.
                 waited = Some(self.starves());
-                continue;
             }
-            drop(self.freed.wait_timeout(room, ROOM_LOOK).unwrap_or_else(|e| e.into_inner()));
+            std::thread::sleep(Duration::from_micros(300));
         }
     }
 
@@ -2057,7 +1916,25 @@ impl Card {
     }
 
     fn new_budget(&self) -> Option<Duration> {
-        self.options.new_budget.filter(|_| self.in_world())
+        let base = self.options.new_budget.filter(|_| self.in_world())?;
+        #[cfg(test)]
+        if self.options.in_world_override.is_some() {
+            return Some(base);
+        }
+        Some(adaptive_base(base, super::frames::last()))
+    }
+
+    /// When in-world and pending uploads overflow [`OVERFLOW_PENDING`] or VRAM is short,
+    /// clamp `texture_distance` back to `1.0` without dropping queued jobs (dropping a
+    /// finer promotion leaves the engine believing the level is resident).
+    fn clamp_on_overflow(&self) {
+        if !self.in_world() {
+            return;
+        }
+        let short = card::short() || self.short.load(Relaxed);
+        if short || lock(&self.pending).jobs.len() > OVERFLOW_PENDING {
+            crate::engine::texture_distance::clamp_to_game();
+        }
     }
 
     fn now(&self) -> Instant {
@@ -2071,6 +1948,9 @@ impl Card {
     /// Brings `pace` up to date: whether budgets count, the frame, the new-texture budget, and whose jobs somebody waits for. Gives back the time.
     fn look(&self, pace: &mut Pace, jobs: &VecDeque<Job>) -> Instant {
         let now = self.now();
+        if jobs.is_empty() {
+            pace.held = None;
+        }
         if let Some(most) = self.options.held_most
             && pace.relieve(now, most, self.starved.load(Relaxed) > 0)
             && pace.new_budget.is_some()
@@ -2082,17 +1962,20 @@ impl Card {
         pace.budgets = self.options.budgets;
         pace.hurried.clone_from(&lock(&self.hurried));
         pace.smooth = self.options.turn_smooth && pace.new_budget.is_some();
-        // (`LARP_PC_TURN_SMOOTH=0` has no `held_most`, and stays as RC2 was.)
-        pace.clocked = !self.options.turn_smooth && self.options.held_most.is_some() && pace.new_budget.is_some();
-        if (self.options.skip_empty || pace.smooth || pace.clocked) && !pace.hurried.is_empty() {
-            // A waiter for a cache hit also waits for its producer, possibly on another handle.
+        if !pace.hurried.is_empty() {
+            // A waiter for a cache hit or a kept-levels copy also waits for its producer, possibly on another handle.
             let mut wanted = HashSet::default();
             for j in jobs.iter().rev() {
                 if !j.cache_hit() && wanted.contains(&Arc::as_ptr(&j.into)) && !pace.hurried.contains(&j.handle) {
                     pace.hurried.push(j.handle);
                 }
-                if j.cache_hit() && pace.hurried.contains(&j.handle) {
-                    wanted.insert(Arc::as_ptr(&j.into));
+                if pace.hurried.contains(&j.handle) {
+                    if j.cache_hit() {
+                        wanted.insert(Arc::as_ptr(&j.into));
+                    }
+                    if let Some((old, _)) = &j.kept {
+                        wanted.insert(Arc::as_ptr(old));
+                    }
                 }
             }
         }
@@ -2116,7 +1999,7 @@ impl Card {
         }
         self.look(pace, jobs);
         // next() sends waited-for handles on their own. Don't scan a paced backlog twice.
-        if (pace.smooth || pace.clocked) && (pace.mip_due || pace.new_full() || !pace.hurried.is_empty()) {
+        if pace.smooth && (pace.mip_due || pace.new_full() || !pace.hurried.is_empty()) {
             return Vec::new();
         }
         let mut finer = 0;
@@ -2132,6 +2015,7 @@ impl Card {
         let (mut bytes, mut before, mut gains, mut new_picked) = (0, 0, false, 0usize);
         let mut before_count = 0;
         let mut goes = Vec::with_capacity(jobs.len());
+        let urgent = !pace.hurried.is_empty() && jobs.iter().any(|j| pace.hurried.contains(&j.handle));
         let at_once = pace.budgets.at_once;
         let list_most = unscaled(at_once, AT_ONCE, super::pressure::list_budget(at_once));
         for j in &*jobs {
@@ -2143,8 +2027,8 @@ impl Card {
             let new_blocked = j.kept.is_none()
                 && !hit
                 && !hurried
-                && (pace.new_full() || (pace.new_budget.is_some() && new_picked >= UPLOADS_PER_LIST));
-            let go = (j.kept.is_none() || hurried)
+                && (pace.new_full() || (pace.new_budget.is_some() && new_picked >= pace.room()));
+            let go = (if urgent { hurried } else { j.kept.is_none() || hurried })
                 && !new_blocked
                 && !waiting.contains(&j.handle)
                 && !(hit && unfilled.contains(&Arc::as_ptr(&j.into)));
@@ -2188,7 +2072,7 @@ impl Card {
         jobs.rotate_right(left);
         // If this list uses the rest of the frame, the next wake still owes the
         // older mip changes their turn before another first-view list.
-        pace.mip_due = pace.smooth || pace.clocked;
+        pace.mip_due = pace.smooth;
         self.counts.ahead.fetch_add(1, Relaxed);
         list
     }
@@ -2206,9 +2090,8 @@ impl Card {
         let list_most = super::pressure::list_budget(pace.budgets.at_once);
         let mut batch = Batch::default();
         let mut deferred = HashSet::default();
-        // As in LarpSandwich Native (MochaMishu, GPL-3.0-or-later), a waiter behind a
-        // burst goes first. Keep its producers and all changes on those handles in order.
-        batch.urgent = (pace.smooth || pace.clocked) && !pace.hurried.is_empty() && jobs.iter().any(|j| pace.hurried.contains(&j.handle));
+        // Drain hurried (actually awaited) handles and their producers ahead of speculative jobs.
+        batch.urgent = !pace.hurried.is_empty() && jobs.iter().any(|j| pace.hurried.contains(&j.handle));
         if pace.smooth && pace.new_full() && !batch.urgent && !jobs.iter().any(Job::cache_hit) {
             pace.held.get_or_insert(now);
             return Vec::new();
@@ -2217,7 +2100,7 @@ impl Card {
         let pick = |j: &Job| {
             // Without empty-list skipping a hit calls there() itself. Make it wait
             // for the producer's list, including when the clock cuts that list short.
-            if (pace.smooth || pace.clocked) && !self.options.skip_empty && !j.cache_hit() {
+            if pace.smooth && !self.options.skip_empty && !j.cache_hit() {
                 deferred.insert(Arc::as_ptr(&j.into));
             }
             // A paced upgrade may already be in the store. Do not publish its hit (or later jobs of that handle) ahead of it.
@@ -2275,9 +2158,6 @@ impl Card {
 
     /// A frame begins: it has bytes for finer levels again, and whatever waits for them goes.
     pub(super) fn begins(&self) {
-        if THREAD_KIND.get() == OTHER_THREAD {
-            THREAD_KIND.set(FRAME_THREAD);
-        }
         self.frames.fetch_add(1, Relaxed);
         if self.moves_wait.swap(false, Relaxed) || wake_for_frame(&self.pending, self.options.stutter_guard) {
             // SAFETY: our event.
@@ -2288,7 +2168,7 @@ impl Card {
     /// One nonblocking look for small jobs that arrived while recording upgrades. Never extend a first view or a
     /// hurried list. Take only a prefix, through at most the first new view, without starting another frame's budget.
     fn top_up(&self, pace: &mut Pace, jobs: &mut Vec<Job>) {
-        if !pace.hurried.is_empty() || ((pace.smooth || pace.clocked) && pace.new_full()) || jobs.iter().any(|j| j.kept.is_none()) {
+        if !pace.hurried.is_empty() || (pace.smooth && pace.new_full()) || jobs.iter().any(|j| j.kept.is_none()) {
             return;
         }
         let Ok(mut pending) = self.pending.try_lock() else { return };
@@ -2314,7 +2194,7 @@ impl Card {
                 let bytes = next.bytes();
                 let hit = next.cache_hit();
                 let finer = next.kept.is_some();
-                let new_ok = (finer && !pace.clocked) || hit || !pace.new_full();
+                let new_ok = finer || hit || !pace.new_full();
                 bytes <= room && new_ok && (!finer || bytes == 0 || pace.spent + bytes <= finer_most)
             };
             let Some(next) = pending.jobs.pop_front_if(fits) else { break };
@@ -2421,8 +2301,7 @@ impl Card {
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free{experiment}); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              VRAM {:?}, {} burst checks, {} empty lists avoided, {} extra jobs batched, {} allocation queries reused, {} lists ahead of finer levels, \
-             {} heaps made again after compaction, {} times too much waited for a later frame, {} small textures taken over from others and {} MiB kept for more; \
-             CreateHeap {}; CreatePlacedResource2 {}; {} heaps made ahead",
+             {} heaps made again after compaction, {} times too much waited for a later frame, {} small textures taken over from others and {} MiB kept for more",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -2452,9 +2331,6 @@ impl Card {
             n(&c.relieved),
             n(&c.again),
             n(&self.spared) >> 20,
-            c.heap_creations.line(),
-            c.placed_creations.line(),
-            n(&c.heaps_ahead),
         )
     }
 }
@@ -2529,7 +2405,8 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &mut Vec<Job>, fro
         }
         if let Some(started) = started && !job.cache_hit() {
             if !pace.hurried.contains(&job.handle)
-                && ((pace.relief.is_none() && card.frames.load(Relaxed) != pace.frame) || (new_made > 0 && pace.full_after(started.elapsed(), new_made)))
+                && pace.relief.is_none()
+                && (card.frames.load(Relaxed) != pace.frame || (new_made > 0 && pace.full_after(started.elapsed(), new_made)))
             {
                 through = i;
                 break;
@@ -2539,17 +2416,7 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &mut Vec<Job>, fro
                 pace.mip_due = false;
             }
         }
-        // By default only the time creations take counts, finer levels' too, and the clock is looked at before each.
-        let is_new = !pace.smooth && (pace.clocked || job.kept.is_none()) && !job.cache_hit() && job.into.allocated().is_none();
-        if pace.clocked {
-            if is_new && new_made > 0 && !pace.hurried.contains(&job.handle) && pace.full_after(new_spent, new_made) {
-                through = i;
-                break;
-            }
-            if job.kept.is_some() {
-                pace.mip_due = false;
-            }
-        }
+        let is_new = !pace.smooth && job.kept.is_none() && !job.cache_hit() && job.into.allocated().is_none();
         let began = is_new.then(Instant::now);
         let Some(into) = job.into.there() else {
             if let Some(began) = began {
@@ -2656,8 +2523,6 @@ struct Pace {
     /// With turn smoothing, count all uploads and time creation through copy recording.
     /// With it off, only count new textures and the time in their allocation as in RC2.
     smooth: bool,
-    /// The default: finer levels' creations count with the new ones', and the clock is looked at between the textures of a list.
-    clocked: bool,
     /// Alternation of first views and mip changes survives a frame boundary.
     mip_due: bool,
     new_spent: Duration,
@@ -2670,10 +2535,8 @@ struct Pace {
     /// Since when there has always been something that waited because its frame had made enough.
     held: Option<Instant>,
     /// Something was held for too long, and this is when more came the last time than a frame may make. Until that is [`BURST_QUIET`] ago, frames may
-    /// make [`RELIEF_TIMES`] as much.
+    /// make as much as comes.
     relief: Option<Instant>,
-    /// When somebody last waited for room for rows. Until that is [`BURST_QUIET`] ago, frames may make as much as comes.
-    lifted: Option<Instant>,
     /// Somebody waits for room for rows: finer levels may have as many bytes as they want, too ([`FINER_A_FRAME`]).
     starved: bool,
 }
@@ -2687,16 +2550,14 @@ impl Pace {
         }
     }
 
-    /// Lets go of more of what has been held for `most`, and of what comes after it for as long as that is more than frames may make. While somebody is
-    /// kept from laying rows out, and shortly after, all of it goes. It goes by time and not by frames: those may take so long because of what is held.
-    /// Whether it begins now.
+    /// Lets go of what has been held for `most`, or keeps somebody from laying rows out, and of all that comes after it for as long as that is more than
+    /// frames may make. It goes by time and not by frames: those may take so long because of what is held. Whether it begins now.
     fn relieve(&mut self, now: Instant, most: Duration, starved: bool) -> bool {
         let since = |t: Instant| now.saturating_duration_since(t);
         self.starved = starved;
         self.relief = self.relief.filter(|&t| since(t) < BURST_QUIET);
-        self.lifted = if starved { Some(now) } else { self.lifted.filter(|&t| since(t) < BURST_QUIET) };
         let goes_on = self.relief.is_some();
-        if starved || self.held.is_some_and(|t| since(t) >= most) || goes_on && self.over(Duration::ZERO, 0, false) {
+        if starved || self.held.is_some_and(|t| since(t) >= most) || goes_on && self.over(Duration::ZERO, 0) {
             (self.relief, self.held) = (Some(now), None);
         }
         self.relief.is_some() && !goes_on
@@ -2716,30 +2577,19 @@ impl Pace {
     }
 
     fn full_after(&self, elapsed: Duration, count: usize) -> bool {
-        self.lifted.is_none() && self.over(elapsed, count, self.relief.is_some())
+        self.relief.is_none() && self.over(elapsed, count)
     }
 
-    /// Whether so much is what a frame may make, or more. `relieved`: with the larger allowance for what has waited too long.
-    fn over(&self, elapsed: Duration, count: usize, relieved: bool) -> bool {
+    /// Whether so much is what a frame may make, or more.
+    fn over(&self, elapsed: Duration, count: usize) -> bool {
         let made = self.new_made + count;
-        (self.smooth && made >= Self::most_uploads(relieved))
-            || self.new_budget.is_some_and(|limit| {
-                let limit = if relieved { (limit * RELIEF_TIMES).max(RELIEF_AT_LEAST) } else { limit };
-                made > 0 && self.new_spent + elapsed >= limit
-            })
-    }
-
-    fn most_uploads(relieved: bool) -> usize {
-        UPLOADS_A_FRAME * if relieved { RELIEF_TIMES as usize } else { 1 }
+        (self.smooth && made >= UPLOADS_A_FRAME)
+            || self.new_budget.is_some_and(|limit| made > 0 && self.new_spent + elapsed >= limit)
     }
 
     /// Number of ordinary uploads still admissible on one list in a paced frame.
     fn room(&self) -> usize {
-        if self.smooth && self.lifted.is_none() {
-            Self::most_uploads(self.relief.is_some()).saturating_sub(self.new_made).min(UPLOADS_PER_LIST)
-        } else {
-            UPLOADS_PER_LIST
-        }
+        if self.smooth && self.relief.is_none() { UPLOADS_A_FRAME.saturating_sub(self.new_made).min(UPLOADS_PER_LIST) } else { UPLOADS_PER_LIST }
     }
 
     fn record_new(&mut self, elapsed: Duration, count: usize) {
@@ -2814,7 +2664,7 @@ impl Batch {
             self.left = true;
             return false;
         }
-        let paced = (!finer || pace.smooth || pace.clocked) && !hit && !hurried;
+        let paced = (!finer || pace.smooth) && !hit && !hurried;
         if paced && (pace.new_full() || (pace.new_budget.is_some() && self.new_picked >= pace.room())) {
             self.held |= pace.new_full();
             self.left = true;
@@ -2867,8 +2717,8 @@ impl Worker {
         if card.options.trim && card.budget_bytes.load(Relaxed) != 0 {
             self.trimmed.get_or_insert_with(Instant::now);
         }
-        let thread_was = THREAD_KIND.replace(WORKER_THREAD);
-        let (mut ahead, mut uploading) = (true, false);
+        card.clamp_on_overflow();
+        let mut ahead = true;
         loop {
             let mut jobs = if ahead { card.ahead(&mut self.pace) } else { Vec::new() };
             ahead = jobs.is_empty();
@@ -2880,7 +2730,6 @@ impl Worker {
             }
             // (What cannot be sent is over as well: its handle must not wait for it.)
             self.upload(card, jobs, done);
-            uploading = true;
             let burst = card.left.load(Relaxed) <= card.check_at.load(Relaxed);
             if burst || self.trim_due(card) {
                 // No sleep, wait or reordering. Land only completed copies, then make their old stretches available to the next list.
@@ -2901,9 +2750,6 @@ impl Worker {
                 // SAFETY: a plain query of this worker's copy fence.
                 self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
             }
-        }
-        if uploading {
-            card.grow_ahead();
         }
         if self.flights.len() < 2 {
             self.moves(card);
@@ -2935,7 +2781,6 @@ impl Worker {
                 Self::release_empty(card);
             }
         }
-        THREAD_KIND.set(thread_was);
     }
 
     /// Reuse the existing trim policy and LRU. Extra checks must not start more compactions or evict active textures.
@@ -3159,7 +3004,6 @@ impl Worker {
             }
             f.jobs.into_iter().for_each(|j| done(Done::finished(j)));
             self.idle.push(f.recorded);
-            card.rows_freed();
         }
     }
 
@@ -4018,109 +3862,6 @@ mod tests {
     }
 
     #[test]
-    fn what_waited_too_long_gets_more_and_only_a_wait_for_room_gets_all() {
-        let start = Instant::now();
-        let budget = Duration::from_millis(NEW_A_FRAME_MS);
-        for smooth in [false, true] {
-            let mut pace = Pace { smooth, new_budget: Some(budget), ..Pace::default() };
-            pace.holds(start, true, true);
-            assert!(!pace.relieve(start, HELD_MOST, false));
-            assert!(pace.relieve(start + HELD_MOST, HELD_MOST, false));
-            // More than a frame's time, but not all there is.
-            pace.record_new(budget, 1);
-            assert!(!pace.new_full());
-            pace.record_new(budget * RELIEF_TIMES, 1);
-            assert!(pace.new_full());
-            // Somebody who waits for room lifts that, and for a moment after.
-            pace.relieve(start + HELD_MOST, HELD_MOST, true);
-            pace.record_new(Duration::from_secs(1), 10_000);
-            assert!(!pace.new_full());
-            assert_eq!(pace.room(), UPLOADS_PER_LIST);
-            pace.relieve(start + HELD_MOST + BURST_QUIET / 2, HELD_MOST, false);
-            assert!(!pace.new_full());
-            // What goes on coming keeps the larger allowance, not the lifting.
-            pace.relieve(start + HELD_MOST + BURST_QUIET, HELD_MOST, false);
-            assert!(pace.relief.is_some() && pace.new_full(), "{smooth}");
-        }
-        let mut pace = Pace { smooth: true, new_budget: Some(Duration::from_secs(60)), ..Pace::default() };
-        pace.holds(start, true, true);
-        pace.relieve(start + HELD_MOST, HELD_MOST, false);
-        pace.record_new(Duration::ZERO, UPLOADS_A_FRAME * RELIEF_TIMES as usize - 1);
-        assert_eq!(pace.room(), 1);
-        pace.record_new(Duration::ZERO, 1);
-        assert!(pace.new_full() && pace.room() == 0);
-    }
-
-    #[test]
-    fn finer_creations_count_by_default_and_what_is_waited_for_does_not() {
-        let budget = Duration::from_millis(NEW_A_FRAME_MS);
-        for clocked in [false, true] {
-            let mut pace = Pace { clocked, new_budget: Some(budget), ..Pace::default() };
-            pace.record_new(budget, 1);
-            assert_eq!(Batch::default().pick_job(&mut pace, 1, true, false, 1), !clocked);
-            assert!(Batch::default().pick_job(&mut pace, 2, true, true, 0), "a hit creates nothing");
-            pace.hurried.push(3);
-            assert!(Batch::default().pick_job(&mut pace, 3, true, false, 1));
-        }
-    }
-
-    #[test]
-    fn the_next_heap_is_made_ahead_only_with_room_to_spare() {
-        let (nominal, low) = (HEAP[1], HEAP[1] / AHEAD_FREE_PART - 1);
-        assert!(heap_wanted(Pressure::Normal, false, AHEAD_HEADROOM, low, nominal));
-        assert!(!heap_wanted(Pressure::Normal, false, AHEAD_HEADROOM, low + 1, nominal));
-        assert!(!heap_wanted(Pressure::Normal, false, AHEAD_HEADROOM - 1, low, nominal));
-        assert!(!heap_wanted(Pressure::Normal, false, u64::MAX, low, nominal), "nothing is known of the card");
-        assert!(!heap_wanted(Pressure::Normal, true, AHEAD_HEADROOM, low, nominal));
-        for pressure in [Pressure::Small, Pressure::Tight] {
-            assert!(!heap_wanted(pressure, false, AHEAD_HEADROOM, low, nominal));
-        }
-    }
-
-    #[test]
-    fn a_heap_made_ahead_is_filled_next_and_not_made_again_while_idle() {
-        let Some(gpu) = Gpu::get() else { return };
-        limit::Pressure::Normal.publish();
-        let card = paced_card(&gpu, true);
-        card.headroom.store(AHEAD_HEADROOM, Relaxed);
-        let place = || card.take(1, HEAP[1] * 7 / 8, &Weak::new(), false, None).unwrap().unwrap().1;
-        let first = place();
-        card.grow_ahead();
-        assert_eq!((card.memory().0, card.counts.heaps_ahead.load(Relaxed)), (2 * HEAP[1], 1));
-        // Nothing was placed since: no other one.
-        card.grow_ahead();
-        assert_eq!(card.memory().0, 2 * HEAP[1]);
-        let second = place();
-        assert_ne!(first.heap, second.heap);
-        assert_eq!(card.counts.heap_creations.calls.load(Relaxed), 2);
-        card.give(first);
-        card.give(second);
-    }
-
-    #[test]
-    fn a_waiter_for_room_gets_what_is_given_back() {
-        let Some(gpu) = Gpu::get() else { return };
-        let card = paced_card(&gpu, true);
-        let mut taken: Vec<_> = (0..CHUNKS).map(|_| card.room(CHUNK / 2, true).map(|a| (a, card.room(CHUNK / 2, true).unwrap())).unwrap()).collect();
-        // Work that is still to be done keeps the card busy.
-        let key = described(3, 64, 64, 1, 1, 28);
-        let into = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0);
-        card.send(Job { handle: 1, into, uploads: Vec::new(), kept: None, since: Instant::now() });
-        std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| card.room(CHUNK / 2, true).unwrap());
-            while card.starved.load(Relaxed) == 0 {
-                std::thread::yield_now();
-            }
-            assert!(!waiter.is_finished());
-            taken.truncate(1);
-            card.rows_freed();
-            waiter.join().unwrap();
-        });
-        assert_eq!((card.counts.waits.load(Relaxed), card.starved.load(Relaxed), lock(&card.room).all.len()), (1, 0, CHUNKS));
-        lock(&card.pending).jobs.clear();
-    }
-
-    #[test]
     fn stretches_are_dealt_out_the_shortest_first_and_join_again() {
         let mut s = Stretches::of(100);
         assert_eq!((s.take(30), s.take(10), s.take(40), s.take(30)), (Some(0), Some(30), Some(40), None));
@@ -4285,6 +4026,123 @@ mod tests {
         assert!(!batch.pick_job(&mut pace, 10, false, false, 1 << 20));
         assert!(batch.pick_job(&mut pace, 20, false, false, 1 << 20));
         assert!(!batch.pick_job(&mut pace, 30, false, false, 1 << 20));
+    }
+
+    #[test]
+    fn adaptive_base_scales_with_slow_frames() {
+        let base = Duration::from_millis(NEW_A_FRAME_MS);
+        assert_eq!(adaptive_base(base, Duration::ZERO), base);
+        assert_eq!(adaptive_base(base, Duration::from_millis(16)), base);
+        assert_eq!(adaptive_base(base, Duration::from_millis(33)), base);
+        assert_eq!(adaptive_base(base, Duration::from_millis(50)), Duration::from_millis(6));
+        assert_eq!(adaptive_base(base, Duration::from_millis(100)), Duration::from_millis(12));
+        // Clamped to FRAME_MOST (250 ms -> 30 ms) so an alt-tab stall cannot create an unbounded budget.
+        assert_eq!(adaptive_base(base, Duration::from_secs(10)), Duration::from_millis(30));
+
+        // Relief lifts the per-frame budget so slow frames cannot starve the row pool.
+        let now = Instant::now();
+        let mut pace = Pace { new_budget: Some(base), relief: Some(now), ..Pace::default() };
+        pace.turn(1, now);
+        assert!(!pace.full_after(Duration::from_millis(12), 64));
+        assert_eq!(pace.room(), UPLOADS_PER_LIST);
+    }
+
+    #[test]
+    fn hurried_textures_drain_before_speculative_ones_without_turn_smooth() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let card = Card::with(
+            &gpu.device,
+            Options { turn_smooth: false, new_budget: Some(Duration::from_millis(4)), in_world_override: Some(true), queue: true, skip_empty: true, ..Options::new() },
+        ).unwrap();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let chunk = card.room(16, true).unwrap().0;
+        for h in 1..=10u64 {
+            let tex = Tex::new(&card, &key, &layout, 0);
+            card.send(Job {
+                handle: h,
+                into: tex,
+                uploads: vec![Upload { chunk: chunk.clone(), parts: vec![(0, Default::default())], bytes: 64 }],
+                kept: None,
+                since: Instant::now(),
+            });
+        }
+        let mut pace = Pace::default();
+        let _hurry = card.hurry(9);
+        let urgent = card.next(&mut pace);
+        assert_eq!(urgent.iter().map(|j| j.handle).collect::<Vec<_>>(), vec![9]);
+        assert_eq!(lock(&card.pending).jobs.len(), 9);
+        lock(&card.pending).jobs.clear();
+    }
+
+    #[test]
+    fn overflow_or_short_memory_clamps_texture_distance_without_dropping_jobs() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let key = described(3, 64, 64, 1, 4, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let make_card = |in_world| Card::with(&gpu.device, Options { in_world_override: Some(in_world), ..Options::new() }).unwrap();
+
+        // While loading (not in-world), neither short VRAM nor overflow clamps texture_distance.
+        let loading = make_card(false);
+        let chunk = loading.room(16, true).unwrap().0;
+        let _ = crate::engine::texture_distance::take_clamped();
+        loading.short.store(true, Relaxed);
+        loading.clamp_on_overflow();
+        assert!(!crate::engine::texture_distance::take_clamped());
+        for h in 0..=OVERFLOW_PENDING as u64 {
+            let into = Tex::new(&loading, &key, &layout, 2);
+            loading.send(Job { handle: h, into, uploads: vec![Upload { chunk: chunk.clone(), parts: Vec::new(), bytes: 64 }], kept: None, since: Instant::now() });
+        }
+        loading.clamp_on_overflow();
+        assert!(!crate::engine::texture_distance::take_clamped());
+        lock(&loading.pending).jobs.clear();
+
+        // In-world: short VRAM clamps texture_distance while keeping every queued job intact.
+        let card = make_card(true);
+        let chunk = card.room(16, true).unwrap().0;
+        let send_job = |handle, into: Arc<Tex>, kept: Option<(Arc<Tex>, Vec<(u32, u32)>)>| {
+            card.send(Job {
+                handle,
+                into,
+                uploads: vec![Upload { chunk: chunk.clone(), parts: Vec::new(), bytes: 64 }],
+                kept,
+                since: Instant::now(),
+            });
+        };
+        let coarse = Tex::new(&card, &key, &layout, 2);
+        let fine = Tex::new(&card, &key, &layout, 0);
+        let hurried_fine = Tex::new(&card, &key, &layout, 0);
+        let downgrade = Tex::new(&card, &key, &layout, 3);
+        let first_view = Tex::new(&card, &key, &layout, 2);
+
+        send_job(1, first_view, None);
+        send_job(2, fine.clone(), Some((coarse.clone(), Vec::new())));
+        send_job(3, downgrade, Some((coarse.clone(), Vec::new())));
+        send_job(4, hurried_fine.clone(), Some((coarse.clone(), Vec::new())));
+        let _hurry = card.hurry(4);
+        let _ = crate::engine::texture_distance::take_clamped();
+        card.short.store(true, Relaxed);
+        card.clamp_on_overflow();
+        assert!(crate::engine::texture_distance::take_clamped());
+        assert!(!fine.upload_failed());
+        assert!(!hurried_fine.upload_failed());
+        assert_eq!(lock(&card.pending).jobs.iter().map(|j| j.handle).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        drop(_hurry);
+        lock(&card.pending).jobs.clear();
+
+        // In-world: pending queue > OVERFLOW_PENDING also clamps texture_distance without dropping promotions.
+        card.short.store(false, Relaxed);
+        for h in 0..=OVERFLOW_PENDING as u64 {
+            let into = Tex::new(&card, &key, &layout, 2);
+            send_job(h, into, None);
+        }
+        let extra_fine = Tex::new(&card, &key, &layout, 0);
+        send_job(9999, extra_fine.clone(), Some((coarse, Vec::new())));
+        card.clamp_on_overflow();
+        assert!(crate::engine::texture_distance::take_clamped());
+        assert!(!extra_fine.upload_failed());
+        assert_eq!(lock(&card.pending).jobs.len(), OVERFLOW_PENDING + 2);
+        lock(&card.pending).jobs.clear();
     }
 
     #[test]

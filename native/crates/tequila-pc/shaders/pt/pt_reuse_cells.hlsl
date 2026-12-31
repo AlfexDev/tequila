@@ -59,10 +59,8 @@ uint ReservoirIndex(uint index) {
 }
 
 void FlushCellTally(uint i) {
-#if PT_STATS
     uint found = WaveActiveSum(pt_tally[i]);
     if (WaveIsFirstLane() && found != 0u) pt_diag.InterlockedAdd(4u * i, found);
-#endif
 }
 #endif
 

@@ -136,17 +136,15 @@ impl Recorder {
         let depth = seen(DEPTH).ok_or("how far away things are is not found")?;
         fits(&light, &clear, &depth)?;
         let textures = [light, clear, depth];
-        let written = [textures[0].clone(), textures[1].clone()];
         let mut done = None;
-        let filter = |list: &ID3D12GraphicsCommandList7| {
-            let [light, clear, depth] = &textures;
-            rays::barrier(list);
-            done = Some(record(&r.device, list, light, clear, depth, |when| r.lists.through(when)));
-        };
         // SAFETY: the dispatch is complete and the textures stay alive through recording.
         unsafe {
-            if self.raw_inline { self.inline_compute(&textures, &written, &[], filter) } else { self.aside(&textures, filter) };
-        }
+            self.aside(&textures, |list| {
+                let [light, clear, depth] = &textures;
+                rays::barrier(list);
+                done = Some(record(&r.device, list, light, clear, depth, |when| r.lists.through(when)));
+            })
+        };
         done.unwrap_or_else(|| Err("there is no list".into()))
     }
 }
