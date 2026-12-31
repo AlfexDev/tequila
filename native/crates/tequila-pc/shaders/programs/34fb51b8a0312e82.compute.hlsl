@@ -746,6 +746,8 @@ int4 hold_places(uint at, float from, float last, uint shift)
 #define LEAF_LUCK 0.4f
 #define LEAF_LEAN 0.35f
 #define LEAF_FAR 1.6f
+// How far apart the places may be, of the change itself, for it to be the same one at all of them.
+#define LEAF_AGREE 0.5f
 #define LEAF_QUICK 5
 #define LEAF_TURNED 0.05f
 // How much of a frame's step goes by the light at the seventeen places together, and not by the pixel's own: the probes' grain is another one 64 pixels
@@ -912,6 +914,46 @@ void hold_moments(Texture2D<float4> diffTex, Texture2D<float4> histTex, Texture2
 float hold_level(float3 c)
 {
     return dot(steady_comp(c), LUMA_WEIGHTS);
+}
+
+// Every pixel lets go of an old light in a frame of its own: a door opened, and for half a second old and new light stood side by side on plants as grain
+// and as a checkerboard. So where STEP_ANEW of the like pixels around have let go lately, one whose light has changed too goes on from their history
+// and not its own, with the frames of STEP_COUNT; and one that has let go itself is drawn towards theirs a little.
+// After Denny's "47-even-fade" (GPL-3.0-or-later), which draws what is held towards all those around; that only who has let go is followed is Tequila's own.
+// Never past what this frame's light says: what a pixel takes from those around comes back to it, and with a factor for each one's own shading leaves
+// under a flood light were three hundred times too bright after 160 frames.
+#define STEP_ANEW 0.4f
+#define STEP_DRAWN 0.25f
+#define STEP_COUNT 4
+#define STEP_YOUNG 5u
+#define STEP_LIKES 4.0f
+// `way`: 1 where the light has come up, -1 where it has gone down, 0 where it has not changed or is not known to.
+// `follows`: this history was an old one, and is theirs now.
+float3 in_step(Texture2D<float4> histTex, Texture2D<float4> histZTex, Texture2D<float4> metaTex, int2 at, int2 last, float3 fresh, float3 kept, float z,
+               uint cls, float histScale, uint count, int way, out bool follows)
+{
+    float  invZ = 1.0f / max(9.99999975e-06f, z);
+    float3 hist = 0.0f;
+    float  n = 0.0f, begun = 0.0f;
+    [unroll]
+    for (uint i = 0u; i < 8u; i++)
+    {
+        int2  q = clamp(at + HOLD_OFFS[i], int2(0, 0), last);
+        uint  meta = asuint(metaTex.Load(int3(q, 0)).x);
+        bool  like = ((meta >> 6u) == cls) & ((meta & 15u) != 0u) & (abs(abs(histZTex.Load(int3(q, 0)).x) - z) * invZ < 0.0500000007f);
+        bool  anew = like & ((meta & 15u) <= STEP_YOUNG);
+        hist += select(anew, steady_comp(finite_or(histTex.Load(int3(q, 0)).xyz * histScale, 0.0f)), 0.0f);
+        n += select(like, 1.0f, 0.0f);
+        begun += select(anew, 1.0f, 0.0f);
+    }
+    float3 own = steady_comp(kept);
+    float3 wanted = hist / max(begun, 1.0f);
+    float  was = dot(own, LUMA_WEIGHTS), here = hold_level(fresh), around = dot(wanted, LUMA_WEIGHTS);
+    bool   may = (n >= STEP_LIKES) & (begun >= STEP_ANEW * n);
+    bool   old = count > STEP_YOUNG;
+    follows = may & old & ((around - was) * (float)way > 0.0f);
+    wanted *= clamp(around, min(was, here), max(was, here)) / max(around, 1.0e-7f);
+    return steady_expand(lerp(own, wanted, select(follows, 1.0f, select(may & !old, STEP_DRAWN, 0.0f))));
 }
 
 // How many times twice as bright a place of a plant is (LEAF_SURE), of two such levels.
@@ -1953,6 +1995,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float sure = LEAF_SURE + LEAF_LUCK * sqrt(apart);
                 bool  up = change > sure;
                 bool  down = -change > sure;
+                bool  follows = false;
+                // The places agree: a door or a lamp, and not the luck of a few rays. (Without this a flood light moved a fifth more patches of leaves.)
+                bool  agree = (up | down) & (sqrt(apart) < LEAF_AGREE * abs(change));
+                [branch]
+                if (agree)
+                {
+                    prevUse = in_step(prevDiffTex, prevDepthTex, prevMetaTex, basePos, maxCoordI, curDiff, prevUse, linearZ, surfaceClass, prevExp,
+                                      (uint)leafStored, (int)up - (int)down, follows);
+                    prevComp = select(prevUse > 1.0f, sqrt(prevUse), prevUse);
+                }
                 if (leafStored > 8)
                 {
                     int run = select(up, ups, select(down, downs, 0));
@@ -1960,8 +2012,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     // The fourth in a row: the light is another one, and its mean begins anew.
                     if ((up | down) & (run >= 3))
                     {
-                        length = 3.0f;
-                        holdStored = 3;
+                        // (Below LEAF_SHORT it would have the old light back from the first one around that has not let go yet. By chance that is right.)
+                        length = agree ? 2.25f : 3.0f;
+                        holdStored = agree ? 4 : 3;
                     }
                 }
                 else
@@ -1975,6 +2028,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         length = min(length, leaf_length(LEAF_QUICK));
                         holdStored = LEAF_QUICK;
                     }
+                }
+                if (follows)
+                {
+                    length = min(length, leaf_length(STEP_COUNT));
+                    holdStored = min(holdStored, STEP_COUNT);
                 }
                 blendFactor = 1.0f - 1.0f / length;
                 [flatten]

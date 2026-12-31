@@ -459,6 +459,8 @@ fn light_that_goes_on_or_off_is_followed_by_what_sways() {
 const ROOM: [u32; 2] = [640, 384];
 /// So many frames after the lamp went on or out the room is looked at.
 const DARK: [u32; 5] = [8, 16, 32, 64, 128];
+/// The most grain there may be 8 and 16 frames after a door has opened or closed.
+const GRAIN: f32 = 0.05;
 
 /// The probes' luck in frame `n`: another one for every 32 pixels, even between them, and more often too dark than too bright. `wild`: how far apart, 0.58
 /// times that in natural logarithms.
@@ -538,6 +540,41 @@ fn a_lamp_that_goes_on_or_out_leaves_no_spots() {
         s.spawn(|| one(super::LIGHT_SHORT, true));
         s.spawn(|| one(ours(), false));
     });
+}
+
+/// How far single pixels are off the mean of the five by five around them, where the light is the same: as a share of it.
+fn single(now: &[f32]) -> f32 {
+    let at = |x: u32, y: u32| now[(y * ROOM[0] + x) as usize];
+    let all: Vec<f32> = (24..ROOM[1] - 24).step_by(3).flat_map(|y| (24..ROOM[0] - 24).step_by(3).map(move |x| (x, y))).map(|(x, y)| {
+        let mean = (0..25).map(|k| at(x + k % 5 - 2, y + k / 5 - 2)).sum::<f32>() / 25.0;
+        (at(x, y) / mean - 1.0).powi(2)
+    }).collect();
+    (all.iter().sum::<f32>() / all.len() as f32).sqrt()
+}
+
+/// A door opens or closes: what sways lets go of the old light together, not each pixel in a frame of its own with old and new side by side.
+#[test]
+fn a_door_leaves_no_grain_on_what_sways() {
+    let one = |opens: bool| {
+        let Some(gpu) = card() else { return };
+        let mut room = Wall::seen_from(&gpu, super::LIGHT_SHORT, 4, ROOM, [0.8, 0.48], [0.0; 2], 0.0);
+        fill(&gpu, ROOM, &room.read[5], true, &vec![[0, LEAF, 0, 0]; (ROOM[0] * ROOM[1]) as usize]);
+        // Six times the room's own light beside the door, a third of that on top at the far end.
+        let door = |p: usize| 0.3 / (1.0 + (p % ROOM[0] as usize) as f32 / 320.0);
+        let lit = |n: u32, open: f32| held(&gpu, &luck(n % 32, 0.25).iter().enumerate().map(|(p, luck)| f([(0.06 + open * door(p)) * luck; 4])).collect::<Vec<_>>());
+        let [before, after] = if opens { [0.0, 1.0] } else { [1.0, 0.0] };
+        let rest: Vec<ID3D12Resource> = (0..32).map(|n| lit(n, before)).collect();
+        (0..96).for_each(|n| room.go_on(&rest[n % 32]));
+        for n in 1..=16 {
+            room.go_on(&lit(n, after + (before - after) * (-(n as f32) / 2.0).exp()));
+            if n % 8 != 0 { continue }
+            let now: Vec<f32> = room.seen(LIGHTS[0]).iter().enumerate().map(|(p, v)| v / (0.06 + after * door(p))).collect();
+            let [grain, off] = [single(&now), now.iter().map(|v| (v - 1.0).abs()).sum::<f32>() / now.len() as f32];
+            println!("opens {opens}, {n} frames on: grain {grain:.3}, off the new light {off:.2}");
+            assert!(grain < GRAIN, "opens {opens}, {n} frames on: {grain}");
+        }
+    };
+    std::thread::scope(|s| [true, false].map(|opens| s.spawn(move || one(opens))).map(|t| t.join().unwrap()));
 }
 
 /// The waves (radians a pixel) that the sixteen places around one hand on to each other best: stripes 16 pixels apart, and a checkerboard of single ones.
