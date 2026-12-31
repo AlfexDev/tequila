@@ -588,6 +588,48 @@ fn a_pattern_fades_in_a_room_at_rest() {
     assert!(left.iter().all(|v| *v < 0.5), "{left:?}");
 }
 
+/// A normal as the title packs it: twelve bits a direction, `at` the octahedron's from -1 to 1.
+fn facing(at: [f32; 2]) -> Texel {
+    let [x, y] = at.map(|v| ((v + 1.0) * 2047.5) as u32);
+    f([x & 255, x >> 8 | (y & 15) << 4, y >> 4, 0].map(|b| (b as f32 + 0.25) / 255.0))
+}
+
+/// How unquiet a green wall with the class of a plain one is, at rest: leaves of three pixels, each facing elsewhere, and every frame's jitter puts another
+/// one into some of the pixels. As a share of the light, from frame to frame.
+fn leafy_unrest(gpu: &Gpu, code: &[u8]) -> f32 {
+    const WAYS: [[f32; 2]; 5] = [[0.0, 0.0], [0.5, 0.0], [-0.5, 0.0], [0.0, 0.5], [0.0, -0.5]];
+    let leaves = |n: u32| {
+        let [dx, dy] = [n * 7 % 3 % 2, n * 5 % 4 / 2];
+        let way = |x: u32, y: u32| {
+            let h = ((x + dx) / 3).wrapping_mul(0x9e37_79b1) ^ ((y + dy) / 3).wrapping_mul(0x85eb_ca77);
+            WAYS[((h ^ h >> 15).wrapping_mul(0x2c1b_3c6d) >> 16) as usize % 5]
+        };
+        (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| (x, y))).map(|(x, y)| facing(way(x, y))).collect::<Vec<_>>()
+    };
+    let mut wall = Wall::new(gpu, code, 4, 0.0);
+    let (mut last, mut change, mut level) = (Vec::new(), 0.0, 0.0);
+    for n in 0..160 {
+        fill(gpu, SIZE, &wall.read[2], false, &leaves(n));
+        let [now, ..] = wall.draw(&grain(SIZE, n, 1.0));
+        if n > 100 {
+            change += inner(&now).zip(inner(&last)).map(|(a, b): (f32, f32)| (a - b).abs()).sum::<f32>();
+            level += inner(&now).sum::<f32>();
+        }
+        last = now;
+    }
+    change / level
+}
+
+/// The title counts some plants as walls: they are told by how their leaves face.
+#[test]
+fn a_green_wall_with_the_class_of_a_plain_one_is_calm() {
+    let Some(gpu) = card() else { return };
+    let ours = leafy_unrest(&gpu, super::LIGHT_SHORT);
+    println!("a green wall: {ours:.4}");
+    // (0.155 where they were left to the title, 0.022 now.)
+    assert!(ours < 0.04, "{ours}");
+}
+
 /// Programs by name, against each other: `LIGHT_CODES="one=<file>;two=<file>"`, their pictures to `LIGHT_PICS`.
 #[test]
 #[ignore = "for looking at"]

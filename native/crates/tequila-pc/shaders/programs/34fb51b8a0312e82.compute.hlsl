@@ -756,6 +756,12 @@ int4 hold_places(uint at, float from, float last, uint shift)
 // and doubled every 130 frames wherever the view stood still. Up to 0.53 every pattern fades, whatever the places weigh: a pixel's own part, 1 - 0.75 then
 // and its seventeenth of the rest, has to outweigh the other sixteen.
 #define LEAF_LEVEL 0.4f
+// Leaves that the title counts as walls: a green wall in a bar has the class of the wallpaper beside it. There 1 pixel in 100 had a whole history, 96 on the
+// plants of the ceiling, which have the class, and patches moved by 10 percent from picture to picture, not 3. What tells them is how they face: of two
+// quads of the last frame's normals, six pixels off to either side, both have one that is turned away from this pixel's, or one has and the normals of a quad
+// are not alike (their mean is shorter than LEAF_LOOSE). A straight edge has one side like itself and the other all alike, so few of its pixels pass. Not
+// beside people and vehicles: what they uncover would take the shade next to them.
+#define LEAF_LOOSE 0.98f
 
 // What the four bits of a plant's count stand for: up to 8 the frames of leaf_length, 15 a whole history, and 9 to 14 a whole one that this frame's
 // light has not matched for some frames in a row: 12, 13, 14 for one to three frames of brighter light, 9, 10, 11 of darker.
@@ -1455,6 +1461,29 @@ void main(uint3 dtid : SV_DispatchThreadID)
             uint4 above = asuint(prevMetaTex.GatherRed(s0, gatherUV + float2(-6.0f, -5.0f) * screenParams.zw)) >> 6u;
             uint4 below = asuint(prevMetaTex.GatherRed(s0, gatherUV + float2(5.0f, 6.0f) * screenParams.zw)) >> 6u;
             keeps = any(above == FOLIAGE_CLASS) | any(below == FOLIAGE_CLASS);
+            // Leaves with the class of a wall (LEAF_LOOSE).
+            [branch]
+            if (!keeps & !(any(and(above >= 1u, above <= 2u)) | any(and(below >= 1u, below <= 2u))))
+            {
+                const float2 up = gatherUV + float2(-6.0f, -5.0f) * screenParams.zw;
+                const float2 low = gatherUV + float2(5.0f, 6.0f) * screenParams.zw;
+                float4 upX = prevNormTex.GatherRed(s0, up), upY = prevNormTex.GatherGreen(s0, up);
+                float4 lowX = prevNormTex.GatherRed(s0, low), lowY = prevNormTex.GatherGreen(s0, low);
+                float3 upSum = 0.0f, lowSum = 0.0f;
+                bool   upTurned = false, lowTurned = false;
+                [unroll]
+                for (uint i = 0u; i < 4u; i++)
+                {
+                    float3 upN = decode_oct(mad(float2(upX[i], upY[i]), 2.0f, -1.0f));
+                    float3 lowN = decode_oct(mad(float2(lowX[i], lowY[i]), 2.0f, -1.0f));
+                    upTurned = upTurned | (dot(upN, N) < 0.75f);
+                    lowTurned = lowTurned | (dot(lowN, N) < 0.75f);
+                    upSum += upN;
+                    lowSum += lowN;
+                }
+                const float loose = 16.0f * LEAF_LOOSE * LEAF_LOOSE;
+                keeps = (upTurned & lowTurned) | ((upTurned | lowTurned) & ((dot(upSum, upSum) < loose) | (dot(lowSum, lowSum) < loose)));
+            }
         }
 #endif
         [branch]
