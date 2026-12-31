@@ -445,6 +445,109 @@ fn light_that_goes_on_or_off_is_followed_by_what_sways() {
     }
 }
 
+/// A room of what sways or counts as it, and a lamp in it.
+const ROOM: [u32; 2] = [640, 384];
+/// So many frames after the lamp went on or out the room is looked at.
+const DARK: [u32; 5] = [8, 16, 32, 64, 128];
+
+/// The probes' luck in frame `n`: another one for every 32 pixels, even between them, and more often too dark than too bright. `wild`: how far apart, 0.58
+/// times that in natural logarithms.
+fn luck(n: u32, wild: f32) -> Vec<f32> {
+    let one = |x: u32, y: u32| {
+        let mut h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca77) ^ n.wrapping_mul(0xc2b2_ae3d);
+        let mut sum = 0.0;
+        for _ in 0..4 {
+            h = (h ^ h >> 15).wrapping_mul(0x2c1b_3c6d) ^ 0x5bd1_e995;
+            sum += (h >> 8) as f32 / 16_777_216.0 - 0.5;
+        }
+        // (Near a normal one with a deviation of 0.58; the mean of what comes out is 1.)
+        (wild * sum - 0.167 * wild * wild).exp()
+    };
+    let across = ROOM[0] / 32 + 1;
+    let all: Vec<f32> = (0..=ROOM[1] / 32).flat_map(|y| (0..across).map(move |x| one(x, y))).collect();
+    let mut out = Vec::with_capacity((ROOM[0] * ROOM[1]) as usize);
+    for y in 0..ROOM[1] {
+        let (row, fy) = ((y / 32 * across) as usize, (y % 32) as f32 / 32.0);
+        for x in 0..ROOM[0] as usize {
+            let (at, fx) = (row + x / 32, (x % 32) as f32 / 32.0);
+            let below = at + across as usize;
+            out.push((all[at] * (1.0 - fx) + all[at + 1] * fx) * (1.0 - fy) + (all[below] * (1.0 - fx) + all[below + 1] * fx) * fy);
+        }
+    }
+    out
+}
+
+/// The room after the lamp went out, or on: for each of DARK how uneven it is within 48 pixels, how far it still is from its new light, and the picture
+/// as a share of that light. The probes themselves take a while to see it: `slow` frames for the most of it.
+fn lamp_turned(gpu: &Gpu, code: &[u8], on: bool, slow: f32, wild: f32) -> Vec<(f32, f32, Vec<f32>)> {
+    let mut room = Wall::seen_from(gpu, code, 4, ROOM, [0.8, 0.48], [0.0; 2], 0.0);
+    fill(gpu, ROOM, &room.read[5], true, &vec![[0, LEAF, 0, 0]; (ROOM[0] * ROOM[1]) as usize]);
+    // Eight times the room's own light under the lamp, a fifth of it on top at the far end.
+    let lamp: Vec<f32> = (0..ROOM[0] * ROOM[1]).map(|p| ((p % ROOM[0]) as f32 - 90.0, (p / ROOM[0]) as f32 - 190.0)).map(|(x, y)| 0.4 / (1.0 + (x * x + y * y) / 9000.0)).collect();
+    // (As the probes' own: the same rays again after 32 frames.)
+    let lucks: Vec<Vec<f32>> = std::thread::scope(|s| (0..32).map(|n| s.spawn(move || luck(n, wild))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+    let light = |n: u32, on: f32| lamp.iter().zip(&lucks[(n % 32) as usize]).map(|(lamp, luck)| f([(0.05 + on * lamp) * luck; 4])).collect::<Vec<_>>();
+    let [before, after] = if on { [0.0, 1.0] } else { [1.0, 0.0] };
+    (0..70).for_each(|n| drop(room.draw(&light(n, before))));
+    let mut all = Vec::new();
+    for n in 1..=DARK[DARK.len() - 1] {
+        let lamps = after + (before - after) * (-(n as f32) / slow).exp();
+        let now = room.draw(&light(70 + n, lamps))[0].clone();
+        if !DARK.contains(&n) { continue }
+        let now: Vec<f32> = now.iter().zip(&lamp).map(|(v, lamp)| v / (0.05 + lamps * lamp)).collect();
+        let at = |x: u32, y: u32| now[(y * ROOM[0] + x) as usize];
+        let (mut uneven, mut left, mut count) = (0.0, 0.0, 0.0);
+        for by in (48..ROOM[1] - 96).step_by(48) {
+            for bx in (48..ROOM[0] - 96).step_by(48) {
+                // (Means of 4 by 4 pixels, against the plane through them: a slope is no pattern.)
+                let v: Vec<(f32, f32, f32)> = (0..144).map(|k| (k % 12, k / 12)).map(|(i, j)| ((0..16).map(|q| at(bx + i * 4 + q % 4, by + j * 4 + q / 4)).sum::<f32>() / 16.0, i as f32 - 5.5, j as f32 - 5.5)).collect();
+                let m = v.iter().map(|v| v.0).sum::<f32>() / 144.0;
+                let [sx, sy] = [v.iter().map(|v| v.0 * v.1).sum::<f32>() / 1716.0, v.iter().map(|v| v.0 * v.2).sum::<f32>() / 1716.0];
+                uneven += (v.iter().map(|v| (v.0 - m - sx * v.1 - sy * v.2).powi(2)).sum::<f32>() / 144.0).sqrt() / m;
+                left += (m - 1.0).abs();
+                count += 1.0;
+            }
+        }
+        all.push((uneven / count, left / count, now));
+    }
+    all
+}
+
+/// Each place of what sways goes by those around it too: together they must not make a pattern of their own while the light changes.
+#[test]
+fn a_lamp_that_goes_on_or_out_leaves_no_spots() {
+    let one = |code: &[u8], on: bool| {
+        let Some(gpu) = card() else { return };
+        let uneven: Vec<f32> = lamp_turned(&gpu, code, on, 30.0, 0.25).iter().map(|a| a.0).collect();
+        println!("on {on}: uneven {uneven:.3?}");
+        // (0.060 where what had begun anew went on with those around it.)
+        assert!(uneven.iter().all(|v| *v < 0.03), "on {on}: {uneven:?}");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| one(super::LIGHT_SHORT, false));
+        s.spawn(|| one(super::LIGHT_SHORT, true));
+        s.spawn(|| one(ours(), false));
+    });
+}
+
+/// Programs by name, against each other: `LIGHT_CODES="one=<file>;two=<file>"`, their pictures to `LIGHT_PICS`.
+#[test]
+#[ignore = "for looking at"]
+fn lamp_turned_side_by_side() {
+    let Some(gpu) = card() else { return };
+    for code in std::env::var("LIGHT_CODES").unwrap().split(';') {
+        let (name, file) = code.split_once('=').unwrap();
+        let [wild, slow] = [("LIGHT_WILD", 0.25), ("LIGHT_SLOW", 30.0)].map(|(v, or)| std::env::var(v).ok().and_then(|v| v.parse().ok()).unwrap_or(or));
+        let all = lamp_turned(&gpu, &std::fs::read(file).unwrap(), std::env::var("LIGHT_ON").is_ok(), slow, wild);
+        println!("{name}: frames after {DARK:?}: uneven {:.3?}, off by {:.2?}", all.iter().map(|a| a.0).collect::<Vec<_>>(), all.iter().map(|a| a.1).collect::<Vec<_>>());
+        if let Ok(to) = std::env::var("LIGHT_PICS") {
+            for (n, a) in DARK.iter().zip(&all) {
+                std::fs::write(format!("{to}/{name}-{n}.raw"), a.2.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            }
+        }
+    }
+}
+
 /// The same with the program the pack has.
 #[test]
 #[ignore = "needs the pack of the game's programs"]

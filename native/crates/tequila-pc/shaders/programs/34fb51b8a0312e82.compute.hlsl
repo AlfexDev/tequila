@@ -749,7 +749,9 @@ int4 hold_places(uint at, float from, float last, uint shift)
 #define LEAF_QUICK 5
 #define LEAF_TURNED 0.05f
 // How much of a frame's step goes by the light at the seventeen places together, and not by the pixel's own: the probes' grain is another one 64 pixels
-// on, so it goes by a quarter where few rays meet a lamp. The rest keeps the pixel's own light right.
+// on, so it goes by a quarter where few rays meet a lamp. The rest keeps the pixel's own light right. Only for a whole history, in a frame whose light is no
+// other one, and not by places that have just begun anew: where a lamp in a room fades, a pixel that is there already would go on darker with those around
+// it that are not, and rooms were full of dark spots as far apart as the places are, for seconds.
 #define LEAF_LEVEL 0.75f
 
 // What the four bits of a plant's count stand for: up to 8 the frames of leaf_length, 15 a whole history, and 9 to 14 a whole one that this frame's
@@ -1899,10 +1901,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     float wasThere = hold_level(finite_or(prevDiffTex.Load(int3(was, 0)).xyz * prevExp, 0.0f));
                     // A place counts by how alike the light kept there is. (By that alone, and as a difference: a ratio of the two leans to the bright.)
                     float like = min(wasThere, ownWas) / max(max(wasThere, ownWas), 1.0e-7f);
-                    moved += like * (nowThere - wasThere);
-                    likes += like;
-                    // (The sky has no light.)
-                    float lit = (float)(wasThere > 0.0f);
+                    // The sky has no light, and to a whole history a place that has just begun anew says nothing.
+                    int   stored = (int)(asuint(prevMetaTex.Load(int3(was, 0)).x) & 15u);
+                    float lit = (float)((wasThere > 0.0f) & ((leafStored <= 8) | (stored > 8)));
+                    moved += lit * like * (nowThere - wasThere);
+                    likes += lit * like;
                     step = leaf_doublings(nowThere, wasThere) * lit;
                     steps += step;
                     squares += step * step;
@@ -1943,7 +1946,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 }
                 blendFactor = 1.0f - 1.0f / length;
                 [flatten]
-                if (leafStored >= 5)
+                if ((leafStored > 8) & (holdStored == 15))
                 {
                     // (All of it in the compressed light, as the levels are.)
                     curComp = lerp(curComp, prevComp * clamp(1.0f + moved / (likes * max(ownWas, 1.0e-7f)), 0.0f, 8.0f), LEAF_LEVEL);
