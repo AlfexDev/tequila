@@ -729,20 +729,28 @@ int4 hold_places(uint at, float from, float last, uint shift)
 // - where the four taps have no history, or fewer than LEAF_SHORT frames, the likest pixel of each corner of the six by six around is asked, and theirs
 //   is taken if it is longer: the light is alike over far more than that;
 // - it is blended over up to LEAF_FRAMES frames, one and a half rounds of the probes' rays;
-// - unless the light around has changed: eight places up to 23 pixels off, as they are lit now against what is kept of them. One frame says nothing: with a
-//   flood light behind trees half of all patches are 1.3 times off in any frame, as few rays meet so small a lamp, and a length cut by that lets just that
-//   through (there patches moved by 8 percent, 5 now, 13 with the title's way). Only the fourth frame in a row that is LEAF_FROM times brighter or darker
-//   begins the mean anew, and a run once begun goes on from LEAF_ON times. A lamp is missed more often than it is hit, so slightly darker frames count by
-//   chance. A mean still growing has no room for a run in its four bits: there a change of LEAF_FAR times is let in at once, over LEAF_QUICK's frames.
+// - unless the light around has changed: seventeen places up to 110 pixels off, as they are lit now against what is kept of them (LEAF_SURE). One frame
+//   says nothing: with a flood light behind trees half of all patches are 1.3 times off in any frame, as few rays meet so small a lamp, and a length cut
+//   by that lets just that through (there patches moved by 8 percent, 5 now, 13 with the title's way). Only the fourth frame in a row that is brighter or
+//   darker begins the mean anew. A mean still growing has no room for a run in its four bits: there a change of LEAF_FAR is let in at once, over
+//   LEAF_QUICK's frames.
 // In that field patches of crops then move by 1.3 to 1.6 percent, not 3.5 to 5.1. Light four times as bright is half there after four frames.
 #define LEAF_SHORT 4.0f
 #define LEAF_FRAMES 48.0f
-#define LEAF_FROM 1.4f
-#define LEAF_ON 1.15f
-#define LEAF_DOWN_CHANCE 0.3f
-#define LEAF_FAR 3.0f
+// Is it another light, or the rays' luck? By the mean of the changes at all places, each in doublings: a lamp that one ray in a hundred meets makes one
+// place forty times as bright, which says no more there than three doublings. How far apart the places are tells how much of it is luck: that
+// makes the mean of the logarithms too small (LEAF_LEAN times the variance puts it back) and the change it takes to be sure greater. By the plain mean
+// of eight places one leaf pixel in ninety began anew in EVERY frame under trees at night, two fifths brighter or darker at once: leaves flashed all over
+// the trees. (Captured there: another light by chance in 2 to 4 frames of 100, hardly ever four in a row; one four times as bright or dark is seen in 97.)
+#define LEAF_SURE 0.4f
+#define LEAF_LUCK 0.4f
+#define LEAF_LEAN 0.35f
+#define LEAF_FAR 1.6f
 #define LEAF_QUICK 5
 #define LEAF_TURNED 0.05f
+// How much of a frame's step goes by the light at the seventeen places together, and not by the pixel's own: the probes' grain is another one 64 pixels
+// on, so it goes by a quarter where few rays meet a lamp. The rest keeps the pixel's own light right.
+#define LEAF_LEVEL 0.75f
 
 // What the four bits of a plant's count stand for: up to 8 the frames of leaf_length, 15 a whole history, and 9 to 14 a whole one that this frame's
 // light has not matched for some frames in a row: 12, 13, 14 for one to three frames of brighter light, 9, 10, 11 of darker.
@@ -893,6 +901,14 @@ void hold_moments(Texture2D<float4> diffTex, Texture2D<float4> histTex, Texture2
 float hold_level(float3 c)
 {
     return dot(steady_comp(c), LUMA_WEIGHTS);
+}
+
+// How many times twice as bright a place of a plant is (LEAF_SURE), of two such levels.
+float leaf_doublings(float now, float was)
+{
+    float2 lights = float2(now, was);
+    lights = select(lights > 1.0f, lights * lights, lights) + 1.0e-4f;
+    return clamp(log2(lights.x / lights.y), -3.0f, 3.0f);
 }
 
 // Fidelity bbc8af0: a valid match on pavement can still carry a moved shadow when both
@@ -1865,28 +1881,43 @@ void main(uint3 dtid : SV_DispatchThreadID)
             [branch]
             if (keeps)
             {
-                static const int2 WIDE[8] = { int2(-9, -9), int2(10, -8), int2(-8, 10), int2(9, 9), int2(-22, 3), int2(23, -4), int2(4, -22), int2(-3, 23) };
-                float lightNow = hold_level(curDiff);
-                float lightWas = hold_level(prevDiff);
+                static const int2 WIDE[16] = { int2(-18, -18), int2(20, -16), int2(-16, 20), int2(18, 18), int2(-44, 6), int2(46, -8), int2(8, -44), int2(-6, 46),
+                                               int2(-70, -62), int2(66, -72), int2(-64, 70), int2(72, 64), int2(-108, 10), int2(110, -14), int2(12, -108), int2(-10, 110) };
+                float ownWas = hold_level(prevDiff);
+                float moved = hold_level(curDiff) - ownWas;
+                float likes = 1.0f;
+                float step = leaf_doublings(hold_level(curDiff), ownWas);
+                float steps = step;
+                float squares = step * step;
+                float places = 1.0f;
                 [unroll]
-                for (uint i = 0u; i < 8u; i++)
+                for (uint i = 0u; i < 16u; i++)
                 {
                     int2 at = clamp(int2(pix) + WIDE[i], int2(0, 0), maxCoordI);
                     int2 was = clamp(at + basePos - int2(pix), int2(0, 0), maxCoordI);
-                    lightNow += hold_level(finite_or(curDiffTex.Load(int3(at, 0)).xyz * expCur.x, 0.0f));
-                    lightWas += hold_level(finite_or(prevDiffTex.Load(int3(was, 0)).xyz * prevExp, 0.0f));
+                    float nowThere = hold_level(finite_or(curDiffTex.Load(int3(at, 0)).xyz * expCur.x, 0.0f));
+                    float wasThere = hold_level(finite_or(prevDiffTex.Load(int3(was, 0)).xyz * prevExp, 0.0f));
+                    // A place counts by how alike the light kept there is. (By that alone, and as a difference: a ratio of the two leans to the bright.)
+                    float like = min(wasThere, ownWas) / max(max(wasThere, ownWas), 1.0e-7f);
+                    moved += like * (nowThere - wasThere);
+                    likes += like;
+                    // (The sky has no light.)
+                    float lit = (float)(wasThere > 0.0f);
+                    step = leaf_doublings(nowThere, wasThere) * lit;
+                    steps += step;
+                    squares += step * step;
+                    places += lit;
                 }
                 float length = min(leaf_length(leafStored) + 1.0f, LEAF_FRAMES);
                 float dice = hold_dice(uint2(pix.yx), curDiff, linearZ);
-                // Once begun, a run goes on with less: the light kept around a pixel that begins anew a frame later has already half changed.
                 int   ups = select((leafStored >= 12) & (leafStored <= 14), leafStored - 11, 0);
                 int   downs = select((leafStored >= 9) & (leafStored <= 11), leafStored - 8, 0);
-                // (The means are of the compressed light, so that no single pixel makes them; how far apart they are is a matter of the light itself.)
-                float2 lights = float2(lightNow, lightWas) / 9.0f;
-                lights = select(lights > 1.0f, lights * lights, lights);
-                float ratio = lights.x / max(lights.y, 1.0e-7f);
-                bool  up = ratio > lerp(LEAF_FROM, LEAF_ON, (float)ups * 0.333333343f);
-                bool  down = ratio * lerp(LEAF_FROM, LEAF_ON, (float)downs * 0.333333343f) < 1.0f;
+                float change = steps / places;
+                float apart = max(squares / places - change * change, 0.0f);
+                change += LEAF_LEAN * apart;
+                float sure = LEAF_SURE + LEAF_LUCK * sqrt(apart);
+                bool  up = change > sure;
+                bool  down = -change > sure;
                 if (leafStored > 8)
                 {
                     int run = select(up, ups, select(down, downs, 0));
@@ -1894,28 +1925,29 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     // The fourth in a row: the light is another one, and its mean begins anew.
                     if ((up | down) & (run >= 3))
                     {
-                        length = 2.0f;
-                        holdStored = 2;
-                    }
-                    else if (down & (dice * ratio > LEAF_DOWN_CHANCE))
-                    {
-                        // (A small lamp is missed far more often than it is hit: darker frames count by chance.)
-                        holdStored = select(downs == 0, 15, leafStored);
+                        length = 3.0f;
+                        holdStored = 3;
                     }
                 }
                 else
                 {
-                    float steps = leaf_length(select(leafStored >= 8, 15, leafStored + 1)) - leaf_length(leafStored);
-                    holdStored = select(dice * steps < 1.0f, select(leafStored >= 8, 15, leafStored + 1), leafStored);
+                    float grown = leaf_length(select(leafStored >= 8, 15, leafStored + 1)) - leaf_length(leafStored);
+                    holdStored = select(dice * grown < 1.0f, select(leafStored >= 8, 15, leafStored + 1), leafStored);
                     holdStored = max(holdStored, 1);
                     // A mean still growing has no room for a run: a change by far is let in at once.
-                    if ((leafStored > LEAF_QUICK) & ((ratio > LEAF_FAR) | (ratio * LEAF_FAR < 1.0f)))
+                    if ((leafStored > LEAF_QUICK) & (abs(change) > max(sure, LEAF_FAR)))
                     {
                         length = min(length, leaf_length(LEAF_QUICK));
                         holdStored = LEAF_QUICK;
                     }
                 }
                 blendFactor = 1.0f - 1.0f / length;
+                [flatten]
+                if (leafStored >= 5)
+                {
+                    // (All of it in the compressed light, as the levels are.)
+                    curComp = lerp(curComp, prevComp * clamp(1.0f + moved / (likes * max(ownWas, 1.0e-7f)), 0.0f, 8.0f), LEAF_LEVEL);
+                }
             }
             // The half-size picture of section 8 keeps this length; the three lights of a whole history at rest are
             // blended over HOLD_FRAMES.
