@@ -752,7 +752,10 @@ int4 hold_places(uint at, float from, float last, uint shift)
 // on, so it goes by a quarter where few rays meet a lamp. The rest keeps the pixel's own light right. Only for a whole history, in a frame whose light is no
 // other one, and not by places that have just begun anew: where a lamp in a room fades, a pixel that is there already would go on darker with those around
 // it that are not, and rooms were full of dark spots as far apart as the places are, for seconds.
-#define LEAF_LEVEL 0.75f
+// Never more than a half: what is kept at a place moves those around it, which move it in turn. At three quarters stripes 16 pixels apart fed each other
+// and doubled every 130 frames wherever the view stood still. Up to 0.53 every pattern fades, whatever the places weigh: a pixel's own part, 1 - 0.75 then
+// and its seventeenth of the rest, has to outweigh the other sixteen.
+#define LEAF_LEVEL 0.4f
 
 // What the four bits of a plant's count stand for: up to 8 the frames of leaf_length, 15 a whole history, and 9 to 14 a whole one that this frame's
 // light has not matched for some frames in a row: 12, 13, 14 for one to three frames of brighter light, 9, 10, 11 of darker.

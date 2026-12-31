@@ -96,9 +96,12 @@ fn buffer(gpu: &Gpu, words: &[u32]) -> ID3D12Resource {
     made
 }
 
+fn held(gpu: &Gpu, texels: &[Texel]) -> ID3D12Resource {
+    buffer(gpu, &texels.iter().flatten().copied().collect::<Vec<u32>>())
+}
+
 fn fill(gpu: &Gpu, size: [u32; 2], to: &ID3D12Resource, whole: bool, texels: &[Texel]) {
-    let words: Vec<u32> = texels.iter().flatten().copied().collect();
-    gpu.copy_rows(to, &buffer(gpu, &words), format(whole), size, size[0] * 16, true);
+    gpu.copy_rows(to, &held(gpu, texels), format(whole), size, size[0] * 16, true);
 }
 
 fn root(gpu: &Gpu) -> ID3D12RootSignature {
@@ -246,6 +249,13 @@ impl<'a> Wall<'a> {
         self.frame += 1;
         self.again(1);
         LIGHTS.map(|i| self.seen(i))
+    }
+
+    /// One frame of matte light alone, without a look at it.
+    fn go_on(&mut self, light: &ID3D12Resource) {
+        self.gpu.copy_rows(&self.read[4], light, format(false), self.size, self.size[0] * 16, true);
+        self.frame += 1;
+        self.again(1);
     }
 
     /// The last frame `times` over, from the same history.
@@ -528,6 +538,54 @@ fn a_lamp_that_goes_on_or_out_leaves_no_spots() {
         s.spawn(|| one(super::LIGHT_SHORT, true));
         s.spawn(|| one(ours(), false));
     });
+}
+
+/// The waves (radians a pixel) that the sixteen places around one hand on to each other best: stripes 16 pixels apart, and a checkerboard of single ones.
+const WAVES: [[f32; 2]; 2] = [[-0.3560, 0.1623], [-2.7855, 2.9793]];
+
+/// How much of these waves is left in what is kept 260 frames after the light itself is even again.
+fn waves_left(gpu: &Gpu, code: &[u8]) -> [f32; 2] {
+    let mut room = Wall::seen_from(gpu, code, 4, SIZE_AT_REST, [0.8, 0.8], [0.0; 2], 0.0);
+    fill(gpu, SIZE_AT_REST, &room.read[5], true, &vec![[0, LEAF, 0, 0]; (SIZE_AT_REST[0] * SIZE_AT_REST[1]) as usize]);
+    let turn = |[kx, ky]: [f32; 2], x: u32, y: u32| kx * x as f32 + ky * y as f32;
+    // (All of it goes up and down by a little: whether a history grows is drawn by the light itself, and by the very same light it is always the same draw.)
+    let light = |by: f32| (0..16).map(|n| 0.2 + 0.0003 * n as f32).map(|all| lit(SIZE_AT_REST, |x, y| all * (1.0 + by * WAVES.iter().map(|w| turn(*w, x, y).cos()).sum::<f32>()))).collect::<Vec<_>>();
+    let waves = light(0.08);
+    let [on, off] = [&waves, &light(0.0)].map(|l| l.iter().map(|l| held(gpu, l)).collect::<Vec<_>>());
+    let seen = |room: &Wall| {
+        let now = room.seen(LIGHTS[0]);
+        let mean = now.iter().sum::<f32>() / now.len() as f32;
+        WAVES.map(|w| {
+            let [mut a, mut b] = [0.0; 2];
+            // (Far enough from the edges for all the places.)
+            for (x, y) in (120..SIZE_AT_REST[1] - 120).flat_map(|y| (120..SIZE_AT_REST[0] - 120).map(move |x| (x, y))) {
+                let v = now[(y * SIZE_AT_REST[0] + x) as usize] - mean;
+                a += v * turn(w, x, y).cos();
+                b += v * turn(w, x, y).sin();
+            }
+            a.hypot(b)
+        })
+    };
+    // Only a whole history goes by the places around it.
+    room.draw(&waves[0]);
+    (0..160).for_each(|n| room.go_on(&on[n * 7 % 16]));
+    let before = seen(&room);
+    (0..260).for_each(|n| room.go_on(&off[n * 7 % 16]));
+    let after = seen(&room);
+    [after[0] / before[0], after[1] / before[1]]
+}
+
+const SIZE_AT_REST: [u32; 2] = [384, 384];
+
+/// What each place of what sways takes from those around it comes back to it: at rest that must fade, or stripes grow over a room for as long as the view
+/// stands still.
+#[test]
+fn a_pattern_fades_in_a_room_at_rest() {
+    let Some(gpu) = card() else { return };
+    let left = waves_left(&gpu, super::LIGHT_SHORT);
+    println!("left of the waves: {left:.3?}");
+    // (1.5 times as much as before, and growing, where three quarters of a step went by the places around.)
+    assert!(left.iter().all(|v| *v < 0.5), "{left:?}");
 }
 
 /// Programs by name, against each other: `LIGHT_CODES="one=<file>;two=<file>"`, their pictures to `LIGHT_PICS`.
